@@ -3,6 +3,7 @@
 fn render_map_only(game: &mut crate::game::Game<'_>) -> core::ops::ControlFlow<Result<bool>> {
     use core::ops::ControlFlow::{Break, Continue};
     if !crate::game::reworked_maps::covers_world(game)
+        || crate::game::reworked_maps::map_orbit_camera(game).is_some()
         || game.integrated_starting.is_some()
         || game.pending_entry.is_some()
         || game.pack_reload.is_some()
@@ -40,7 +41,9 @@ fn render_map_only(game: &mut crate::game::Game<'_>) -> core::ops::ControlFlow<R
     game.locator_camera = None;
     game.posed_rotation = None;
     game.screen_blur_requested.set(false);
-    let mut hud = game.hud(size);
+    // Horizon 7ec3f5b keeps `Game::hud` for tests only; build the batch the way render_with does.
+    let mut hud = horizon_client::hud::HudBatch::new(size, game.settings.gui_scale_inputs());
+    game.hud_into(size, &mut hud);
     game.flush_ime(&mut hud);
     game.native_gui_render_post(&mut hud, game.ui.hide_gui, game.focused);
     game.resolve_inline_profiles(&hud.inline_profiles);

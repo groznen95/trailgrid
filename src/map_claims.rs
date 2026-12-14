@@ -109,7 +109,11 @@ pub fn apply(claims: &mut BTreeMap<Chunk, Claim>, reply: Reply) {
                     match symbol {
                         b'-' => { claims.remove(&chunk); }
                         b'#' => { claims.insert(chunk, Claim::Own); }
-                        b'+' | b'X' => { claims.insert(chunk, Claim::Other(None)); }
+                        b'+' | b'X' => {
+                            if !matches!(claims.get(&chunk), Some(Claim::Other(Some(_)))) {
+                                claims.insert(chunk, Claim::Other(None));
+                            }
+                        }
                         _ => {} // O gives the position, so /claim info supplies ownership here.
                     }
                 }
@@ -251,6 +255,27 @@ mod tests {
         assert!(!inbox.receive("Unclaimed this chunk (x -16 to -1, z 32 to 47).", dimension));
         for reply in inbox.replies.drain(..) { apply(&mut claims, reply); }
         assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn survey_retains_named_owners_and_foreign_claims_outside_its_area() {
+        let d = Dimension::Overworld;
+        let known = (d, -1, 0);
+        let remote = (d, 18, -22);
+        let mut claims = BTreeMap::from([
+            (known, Claim::Other(Some("Alex".to_owned()))),
+            (remote, Claim::Other(None)),
+            ((d, 1, 0), Claim::Own),
+        ]);
+        let mut rows = vec![[b'-'; WIDTH]; WIDTH];
+        rows[5][4] = b'X';
+        rows[5][5] = b'O';
+        rows[5][6] = b'+';
+        apply(&mut claims, Reply::Nearby((d, 0, 0), rows));
+        apply(&mut claims, Reply::Own(vec![]));
+        assert_eq!(claims.get(&known), Some(&Claim::Other(Some("Alex".to_owned()))));
+        assert_eq!(claims.get(&remote), Some(&Claim::Other(None)));
+        assert_eq!(claims.get(&(d, 1, 0)), Some(&Claim::Other(None)));
     }
 
     #[test]

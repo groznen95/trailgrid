@@ -2,7 +2,7 @@
 // Engine adapter: this module is injected under game, never into the standalone library.
 use super::Game;
 use super::minimap_compat::MapAccess;
-use super::map_terrain_detail;
+use super::{map_orbit_terrain::Geometry, map_terrain_detail};
 use runtime::{Language, language, tr};
 use ::trailgrid_maps::map_claims::{self, Claim};
 
@@ -186,6 +186,8 @@ enum MenuAction {
     Copy,
     Waypoint,
     ExportPng,
+    ExportArea,
+    ToggleCoverage,
     ImportXaero,
     ImportXaeroCache,
     ScanSave,
@@ -200,6 +202,8 @@ enum MenuAction {
     EditWaypoint,
     DeleteWaypoint,
     Toggle3D,
+    TrackDeath,
+    ReplayDeathDrops,
     Information,
     RefreshClaims,
     TeleportPlayer,
@@ -452,6 +456,11 @@ struct State {
     map_opened: Option<Instant>,
     camera: maps::Camera,
     orbit_angle: f64,
+    orbit_fit: bool,
+    orbit_display: [f64; 2],
+    orbit_distance: Option<f64>,
+    orbit_loading: Option<Instant>,
+    geometry: Option<Geometry>,
     orbit_pitch: f64,
     orbit_height: Option<f64>,
     orbit_drag: Option<([f32; 2], bool)>,
@@ -490,10 +499,14 @@ struct State {
     waypoint_group: Option<String>,
     destinations: BTreeMap<u64,Instant>,
     deaths_outside_reach: BTreeSet<u64>,
+    death_effect: Option<DeathEffect>,
+    tracked_death: Option<u64>,
+    death_arrived: Option<Instant>,
     slime_seed: Option<i64>,
     slime_preview: bool,
     slime_overlay: bool,
     claims: BTreeMap<map_claims::Chunk, Claim>,
+    claim_snapshot: Option<String>,
     last_claim_survey: Option<(map_claims::Chunk, Instant)>,
     opac: super::minimap_providers::OpenPac,
     info_displays: Option<Vec<::trailgrid_maps::xaero_settings::InfoDisplay>>,
@@ -501,6 +514,10 @@ struct State {
     export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     waypoint_import: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     cache_import: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    scan_regions: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    export_corner: Option<(Dimension, Layer, [i32; 2])>,
+    import_preview: Option<::trailgrid_maps::xaero_settings::Import>,
+    confirm_settings_import: bool,
     settings_import: Option<std::sync::mpsc::Receiver<std::io::Result<::trailgrid_maps::xaero_settings::Import>>>,
     xaero_radar_enabled: Option<bool>,
     xaero_profile: Option<String>,
@@ -509,6 +526,9 @@ struct State {
     pending_chat: Option<(String, String)>,
     pending_command: Option<String>,
     map_focus: Option<Spot>,
+    waypoint_pulse: Option<(Spot, Instant)>,
+    waypoint_panel_offset: f32,
+    waypoint_panel_opened: Option<Instant>,
     map_panel: MapPanel,
     map_panel_scroll: usize,
     server_world_name: String,
@@ -563,6 +583,11 @@ impl Default for State {
             map_opened: None,
             camera: maps::Camera::new([0.0; 2], 2.0),
             orbit_angle: 0.,
+            orbit_fit: false,
+            orbit_display: [0., 38_f64.to_radians()],
+            orbit_distance: None,
+            orbit_loading: None,
+            geometry: None,
             orbit_pitch: 38_f64.to_radians(),
             orbit_height: None,
             orbit_drag: None,
@@ -598,10 +623,14 @@ impl Default for State {
             waypoint_group: None,
             destinations: BTreeMap::new(),
             deaths_outside_reach: BTreeSet::new(),
+            death_effect: None,
+            tracked_death: None,
+            death_arrived: None,
             slime_seed: None,
             slime_preview: false,
             slime_overlay: false,
             claims: BTreeMap::new(),
+            claim_snapshot: None,
             last_claim_survey: None,
             opac: super::minimap_providers::OpenPac::default(),
             info_displays: None,
@@ -609,6 +638,10 @@ impl Default for State {
             export: None,
             waypoint_import: None,
             cache_import: None,
+            scan_regions: None,
+            export_corner: None,
+            import_preview: None,
+            confirm_settings_import: false,
             settings_import: None,
             xaero_radar_enabled: None,
             xaero_profile: None,
@@ -617,6 +650,9 @@ impl Default for State {
             pending_chat: None,
             pending_command: None,
             map_focus: None,
+            waypoint_pulse: None,
+            waypoint_panel_offset: 0.,
+            waypoint_panel_opened: None,
             map_panel: MapPanel::None,
             map_panel_scroll: 0,
             server_world_name: String::new(),
@@ -948,9 +984,8 @@ fn biome_icon(game: &Game<'_>, batch: &mut HudBatch, biome: Option<&str>, at: [f
 
 // A small skull for automatic death waypoints, drawn from relative blocks so
 // it stays legible on the map, in the world and in the waypoint list.
-fn draw_skull(game: &Game<'_>, batch: &mut HudBatch, at: [f32; 2], size: f32) {
+fn draw_skull(game: &Game<'_>, batch: &mut HudBatch, at: [f32; 2], size: f32, bone: u32) {
     let u = size / 8.0;
-    let bone = 0xffe9e6dc;
     let socket = 0xff14171c;
     game.native_fill(
         batch,
@@ -1010,13 +1045,36 @@ fn portal_label(kind: Portal) -> &'static str {
 }
 
 // The world block under the pointer, when the pointer is over the map.
-fn hovered_block(view: &View, rect: [f32; 4], mouse: [f32; 2]) -> Option<[i32; 2]> {
+fn world_camera_hit(game: &Game<'_>, state: &State, view: &View, rect: [f32; 4], mouse: [f32; 2]) -> Option<[i32; 3]> {
+    let camera = view.relief.as_ref()?.camera?;
+    let offset = [0, 1].map(|axis| {
+        (f64::from((mouse[axis] - rect[axis]) / rect[axis + 2]) - 0.5) * view.span[axis]
+    });
+    let reach = (2. * view.span[0].hypot(view.span[1])).clamp(256., 1024.);
+    let ray = camera.ray(offset);
+    let live = game.clip_ray_fluids(camera.position, ray, reach, true);
+    if let Some((archived, distance)) = state.geometry.as_ref().and_then(|g| g.ray(game, camera.position, ray, reach))
+        && live.as_ref().is_none_or(|hit| {
+            let relative = [0, 1, 2].map(|axis| hit.point[axis] - camera.position[axis]);
+            relative.into_iter().zip(ray).map(|(a,b)| a*b).sum::<f64>() > distance
+        })
+    {
+        return Some(archived);
+    }
+    live.map(|hit| hit.pos)
+}
+
+fn hovered_block(game: &Game<'_>, state: &State, view: &View, rect: [f32; 4], mouse: [f32; 2]) -> Option<[i32; 2]> {
     if !inside(mouse, rect) {
         return None;
     }
     let x = f64::from((mouse[0] - rect[0]) / rect[2]) * view.width as f64;
     let y = f64::from((mouse[1] - rect[1]) / rect[3]) * view.height as f64;
-    Some(view.block_at(x, y))
+    if view.relief.as_ref().is_some_and(|relief| relief.camera.is_some()) {
+        world_camera_hit(game, state, view, rect, mouse).map(|[x, _, z]| [x, z])
+    } else {
+        Some(view.block_at(x, y))
+    }
 }
 
 // A block's rectangle in GUI pixels, from the frame's own pixel mapping.
@@ -1033,15 +1091,19 @@ fn block_rect(view: &View, rect: [f32; 4], block: [i32; 2]) -> [f32; 4] {
     ]
 }
 
-fn highlight(game: &Game<'_>, batch: &mut HudBatch, view: &View, rect: [f32; 4], block: [i32; 2]) {
+fn highlight(
+    game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View,
+    rect: [f32; 4], block: [i32; 2], mouse: Option<[f32; 2]>,
+) {
     if view.relief.is_some() {
-        let height = view.terrain_height(block);
         let [x,z] = block.map(f64::from);
-        let quad = [[x,z],[x+1.,z],[x+1.,z+1.],[x,z+1.]].map(|point| {
-            let [x,y] = view.screen_at_height(point, height);
-            [rect[0] + x as f32 * rect[2] / view.width as f32, rect[1] + y as f32 * rect[3] / view.height as f32]
-        });
-        game.native_quad(batch, quad, 0x40ffffff);
+        if let Some(height) = mouse.and_then(|at| world_camera_hit(game, state, view, rect, at))
+            .filter(|&[bx, _, bz]| block == [bx, bz]).map(|[_, y, _]| f64::from(y) + 1.)
+            .or_else(|| orbit_surface(game, state, [x + 0.5, z + 0.5]))
+        {
+            paint_orbit_polygon(game, batch, view, rect,
+                &[[x,height,z],[x+1.,height,z],[x+1.,height,z+1.],[x,height,z+1.]], 0x40ffffff);
+        }
         return;
     }
     let cell = block_rect(view, rect, block);
@@ -1185,6 +1247,19 @@ pub(super) fn fit_text(game: &Game<'_>, text: &str, width: f32) -> String {
     out
 }
 
+fn waypoint_position(view: &View, rect: [f32; 4], waypoint: &Waypoint) -> [f32; 2] {
+    let at = [f64::from(waypoint.x) + 0.5, f64::from(waypoint.z) + 0.5];
+    let pixel = if view.relief.as_ref().is_some_and(|relief| relief.camera.is_some()) {
+        view.screen_at_height(at, Some(waypoint.y.saturating_sub(1)))
+    } else {
+        view.screen_at(at)
+    };
+    [
+        rect[0] + pixel[0] as f32 * rect[2] / view.width as f32,
+        rect[1] + pixel[1] as f32 * rect[3] / view.height as f32,
+    ]
+}
+
 fn draw_waypoint(
     game: &Game<'_>,
     batch: &mut HudBatch,
@@ -1193,10 +1268,9 @@ fn draw_waypoint(
     waypoint: &Waypoint,
     letter: &str,
     size: f32,
+    flash: Option<u32>,
 ) {
-    let pixel = view.screen_at([f64::from(waypoint.x) + 0.5, f64::from(waypoint.z) + 0.5]);
-    let x = rect[0] + pixel[0] as f32 * rect[2] / view.width as f32;
-    let y = rect[1] + pixel[1] as f32 * rect[3] / view.height as f32;
+    let [x, y] = waypoint_position(view, rect, waypoint);
     if !inside([x, y], rect) {
         return;
     }
@@ -1207,12 +1281,12 @@ fn draw_waypoint(
         size
     };
     let background = !view.large || game.map_option("world_waypoint_backgrounds") != Some(0);
-    let color = waypoint_argb(waypoint.color);
+    let color = flash.unwrap_or_else(|| waypoint_argb(waypoint.color));
     if background {
         panel_shape(game,batch,[x-width/2.-1.,y-half-1.,width+2.,size+2.],UI_INPUT,color);
     }
     if waypoint.icon == runtime::WaypointIcon::Skull {
-        draw_skull(game, batch, [x, y], size * 0.95);
+        draw_skull(game, batch, [x, y], size * 0.95, flash.unwrap_or(0xffe9e6dc));
         return;
     }
     game.map_text(
@@ -1501,9 +1575,9 @@ fn menu_subtitle(
 
 fn menu_items(
     game: &Game<'_>,
+    state: &State,
     menu: Menu,
     target: Option<PortalTarget>,
-    show_3d: bool,
 ) -> Vec<(&'static str, MenuAction)> {
     let mut items = vec![
         (
@@ -1559,7 +1633,19 @@ fn menu_items(
             MenuAction::CopyDestination,
         ));
     }
-    if menu.waypoint.is_some() {
+    if let Some(spot) = menu.waypoint {
+        if let Some(point) = death_point(state, spot.key) {
+            items.push((if state.tracked_death == Some(spot.key) {
+                tr("Stop tracking death", "Остановить наведение", "Arrêter le guidage", "Dejar de seguir", "Navigation beenden")
+            } else {
+                tr("Track death location", "Наведение к месту смерти", "Rejoindre le lieu de mort",
+                    "Seguir lugar de muerte", "Zum Todesort navigieren")
+            }, MenuAction::TrackDeath));
+            if state.death_effect.as_ref().is_some_and(|effect| effect.marks(point) && !effect.drops.is_empty()) {
+                items.push((tr("Replay item scatter", "Повторить разлёт вещей", "Rejouer la dispersion",
+                    "Repetir la dispersión", "Verstreute Gegenstände erneut zeigen"), MenuAction::ReplayDeathDrops));
+            }
+        }
         items.push((
             tr("Edit waypoint","Изменить метку","Modifier le repère","Editar marcador","Wegpunkt bearbeiten"),
             MenuAction::EditWaypoint,
@@ -1575,7 +1661,7 @@ fn menu_items(
             MenuAction::DeleteWaypoint,
         ));
         items.push((
-            if show_3d {
+            if waypoint_show_3d(state, spot) {
                 tr(
                     "Hide in 3D world",
                     "Скрыть в 3D-мире",
@@ -1673,6 +1759,21 @@ fn menu_items(
         MenuAction::NextXaeroProfile,
     ));
     items.push((
+        tr("Export area from here", "Экспорт области отсюда", "Exporter une zone d’ici",
+            "Exportar zona desde aquí", "Bereich ab hier exportieren"),
+        MenuAction::ExportArea,
+    ));
+    items.push((
+        if game.map_option("world_exploration_overlay") == Some(1) {
+            tr("Hide exploration overlay", "Скрыть слой исследованности", "Masquer l’exploration",
+                "Ocultar exploración", "Erkundung ausblenden")
+        } else {
+            tr("Show exploration overlay", "Показать слой исследованности", "Afficher l’exploration",
+                "Mostrar exploración", "Erkundung anzeigen")
+        },
+        MenuAction::ToggleCoverage,
+    ));
+    items.push((
         tr("Build map from world save", "Построить карту по сохранению", "Construire la carte depuis la sauvegarde",
             "Construir mapa desde el mundo guardado", "Karte aus Welt-Spielstand erstellen"),
         MenuAction::ScanSave,
@@ -1713,7 +1814,8 @@ fn menu_layout(
         } else {
             0.0
         };
-    let height = header + items.len() as f32 * MENU_ROW + MENU_PAD;
+    let row_height = MENU_ROW.min(((size[1] - 12. - header - MENU_PAD) / items.len().max(1) as f32).max(12.));
+    let height = header + items.len() as f32 * row_height + MENU_PAD;
     let x = if menu.at[0] + width > size[0] - 6.0 {
         size[0] - width - 6.0
     } else {
@@ -1731,9 +1833,9 @@ fn menu_layout(
         .map(|index| {
             [
                 rect[0] + 4.0,
-                rect[1] + header + index as f32 * MENU_ROW,
+                rect[1] + header + index as f32 * row_height,
                 rect[2] - 8.0,
-                MENU_ROW,
+                row_height,
             ]
         })
         .collect();
@@ -1810,6 +1912,21 @@ fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuActi
     let target = portal_target(state, menu, fallback);
     state.menu = None;
     match action {
+        MenuAction::TrackDeath => {
+            if let Some(spot) = menu.waypoint { toggle_death_tracking(state, spot.key); }
+        }
+        MenuAction::ReplayDeathDrops => {
+            if let Some(spot) = menu.waypoint
+                && death_point(state, spot.key).is_some_and(|point| {
+                    state.death_effect.as_ref().is_some_and(|effect| effect.marks(point) && !effect.drops.is_empty())
+                })
+                && let Some(dimension) = focus_waypoint(state, spot.key)
+            {
+                if let Some(effect) = &mut state.death_effect { effect.revealed = None; }
+                state.camera.snap_zoom(state.camera.zoom.min(0.4));
+                runtime::initialize(game.native_data_dir(runtime::MOD_ID)).choose_dimension(true, dimension);
+            }
+        }
         MenuAction::ReloadRadarRules => {
             let directory = game.native_data_dir(runtime::MOD_ID);
             let message = match ::trailgrid_maps::radar::load_rules(&directory, true) {
@@ -1823,7 +1940,7 @@ fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuActi
             state.notice = Some((message, Instant::now()));
         }
         MenuAction::ImportXaeroSettings | MenuAction::NextXaeroProfile => {
-            if state.settings_import.is_some() { return; }
+            if state.settings_import.is_some() || state.import_preview.is_some() { return; }
             let source = game.native_data_dir(runtime::MOD_ID);
             let next=action==MenuAction::NextXaeroProfile;
             let (send, reply) = std::sync::mpsc::channel();
@@ -1853,11 +1970,13 @@ fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuActi
             if state.cache_import.is_some() { return; }
             let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
             let leaves = state.leaves.as_ref().map(|(_, leaves)| leaves.clone());
-            match super::minimap_save_scan::reader(game, leaves)
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            match super::minimap_save_scan::reader(game, &state.world, leaves, Arc::clone(&completed))
                 .and_then(|tiles| controller.maps.import_save(state.session, tiles))
             {
                 Ok(reply) => {
                     state.cache_import = Some(reply);
+                    state.scan_regions = Some(completed);
                     state.notice = Some((tr("Reading saved regions…", "Читаю сохранённые регионы…",
                         "Lecture des régions enregistrées…", "Leyendo regiones guardadas…",
                         "Gespeicherte Regionen werden gelesen…").into(), Instant::now()));
@@ -1884,7 +2003,18 @@ fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuActi
                 Err(error) => state.notice = Some((error.to_string(), Instant::now())),
             }
         }
-        MenuAction::ExportPng => export_map_png(game,state,menu.dimension),
+        MenuAction::ExportPng => export_map_png(game, state, menu.dimension, None),
+        MenuAction::ExportArea => {
+            if let Some(frame) = state.frame.as_ref().filter(|frame| {
+                frame.view.session == state.session && frame.view.dimension == menu.dimension
+            }) && state.export.is_none() {
+                state.export_corner = Some((menu.dimension, frame.view.layer, menu.block));
+            }
+        }
+        MenuAction::ToggleCoverage => {
+            let enabled = game.map_option("world_exploration_overlay") == Some(1);
+            state.map_settings_change = Some(("world_exploration_overlay".to_owned(), (!enabled).to_string()));
+        }
         MenuAction::Information => {
             state.info = Some(menu);
             state.info_scroll = 0;
@@ -2165,6 +2295,7 @@ fn poll_cache_import(state: &mut State) {
         Err(TryRecvError::Empty) => return,
     };
     state.cache_import = None;
+    state.scan_regions = None;
     state.notice = Some((message, Instant::now()));
 }
 
@@ -2178,10 +2309,7 @@ fn draw_menu(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     let subtitle = menu_subtitle(game,state,menu,&player);
     let has_subtitle = subtitle.is_some();
     let target = portal_target(state, menu, player.y.floor() as i32);
-    let show_3d = menu
-        .waypoint
-        .map_or(true, |spot| waypoint_show_3d(state, spot));
-    let items = menu_items(game, menu, target, show_3d);
+    let items = menu_items(game, state, menu, target);
     let (rect, rows) = menu_layout(
         game,
         [batch.width, batch.height],
@@ -2191,34 +2319,38 @@ fn draw_menu(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     );
     let mouse = game.cursor();
     ui_panel(game, batch, rect);
+    let header = MENU_HEADER + if has_subtitle { MENU_SUBLINE } else { 0.0 };
+    game.native_fill(batch, [rect[0] + 3., rect[1] + 3., rect[2] - 6., header - 4.], UI_ROW);
+    game.native_fill(batch, [rect[0] + 7., rect[1] + 6., 2., 9.], UI_ACCENT);
     game.map_text(
         batch,
-        &fit_text(game, &menu_title(menu), rect[2] - 16.),
-        [rect[0] + 8.0, rect[1] + 5.0],
-        0xffffff,
-        true,
+        &fit_text(game, &menu_title(menu), rect[2] - 24.),
+        [rect[0] + 14., rect[1] + 6.],
+        UI_TEXT,
+        false,
     );
     if let Some(subtitle) = subtitle.as_deref() {
         game.map_text(
             batch,
-            &fit_text(game, subtitle, rect[2] - 16.),
-            [rect[0] + 8.0, rect[1] + MENU_HEADER - 3.0],
-            UI_ACCENT,
+            &fit_text(game, subtitle, rect[2] - 24.),
+            [rect[0] + 14., rect[1] + MENU_HEADER - 2.],
+            UI_MUTED,
             false,
         );
     }
-    let header = MENU_HEADER + if has_subtitle { MENU_SUBLINE } else { 0.0 };
     game.native_fill(
         batch,
         [rect[0] + 4.0, rect[1] + header - 1.0, rect[2] - 8.0, 1.0],
         UI_EDGE,
     );
     for ((label, _), row) in items.iter().zip(rows) {
-        if inside(mouse, row) {
-            game.native_fill(batch, row, UI_HOVER);
+        let hover = inside(mouse, row);
+        if hover {
+            bevel(game, batch, row, 2., UI_HOVER);
+            game.native_fill(batch, [row[0] + 2., row[1] + 3., 2., row[3] - 6.], UI_ACCENT);
         }
-        game.map_text(batch, &fit_text(game, label, row[2] - 14.),
-            [row[0] + 7.0, row[1] + 4.0], 0xffeee4da, false);
+        game.map_text(batch, &fit_text(game, label, row[2] - 16.),
+            [row[0] + 10., row[1] + (row[3] - 8.) / 2.], if hover { UI_ACCENT } else { UI_TEXT }, false);
     }
 }
 
@@ -2242,13 +2374,20 @@ fn draw_notice(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         );
         game.map_text(batch, &text, [6.0, batch.height - 15.0], 0xffffd24a, false);
     }
-    let Some((text, since)) = state.notice.as_ref() else {
+    let message = if let Some(regions) = &state.scan_regions {
+        let count = regions.load(std::sync::atomic::Ordering::Relaxed);
+        localized_format!("Scanning save · regions processed: {}", "Чтение сохранения · обработано регионов: {}",
+            "Lecture · régions traitées : {}", "Lectura · regiones procesadas: {}", "Lesen · verarbeitete Regionen: {}", count)
+    } else if state.export_corner.is_some() {
+        tr("Click the opposite corner · Esc to cancel", "Выберите противоположный угол · Esc отменяет",
+            "Cliquez sur le coin opposé · Échap pour annuler", "Elige la esquina opuesta · Esc para cancelar",
+            "Gegenüberliegende Ecke anklicken · Esc bricht ab").to_owned()
+    } else if let Some((text, since)) = &state.notice && since.elapsed() <= Duration::from_secs(4) {
+        text.clone()
+    } else {
         return;
     };
-    if since.elapsed() > Duration::from_secs(2) {
-        return;
-    }
-    let text = fit_text(game, text, batch.width - 24.);
+    let text = fit_text(game, &message, batch.width - 24.);
     let width = game.map_text_width(&text);
     let x = (batch.width - width) / 2.0;
     let y = batch.height - 83.0;
@@ -2256,39 +2395,43 @@ fn draw_notice(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     game.map_text(batch, &text, [x, y], UI_ACCENT, true);
 }
 
-pub(super) const UI_SURFACE: u32 = 0xfa111e2b;
-pub(super) const UI_EDGE: u32 = 0xff3e566d;
-pub(super) const UI_ACCENT: u32 = 0xff76ebd0;
-pub(super) const UI_TEXT: u32 = 0xffeef6fc;
-pub(super) const UI_MUTED: u32 = 0xffaabed0;
-pub(super) const UI_SCRIM: u32 = 0xc209131e;
-pub(super) const UI_ROW: u32 = 0xff1a2a3a;
-const UI_INPUT: u32 = 0xff0b1723;
-const UI_SELECTED: u32 = 0xff204c53;
-pub(super) const UI_HOVER: u32 = 0xff273f52;
-const UI_WARNING: u32 = 0xffffcf80;
+pub(super) const UI_SURFACE: u32 = 0xff162026;
+pub(super) const UI_EDGE: u32 = 0xff414e54;
+pub(super) const UI_ACCENT: u32 = 0xfff1d291;
+pub(super) const UI_TEXT: u32 = 0xfff4f3ec;
+pub(super) const UI_MUTED: u32 = 0xffaebcc1;
+pub(super) const UI_SCRIM: u32 = 0xc10d1419;
+pub(super) const UI_ROW: u32 = 0xff202d33;
+const UI_INPUT: u32 = 0xff101a20;
+const UI_SELECTED: u32 = 0xff403728;
+pub(super) const UI_HOVER: u32 = 0xff314249;
+const UI_WARNING: u32 = 0xffffb287;
+const UI_LIVE: u32 = 0xffa4e1be;
+
+fn bevel(game: &Game<'_>, batch: &mut HudBatch, rect: [f32; 4], corner: f32, color: u32) {
+    let [x, y, w, h] = rect;
+    if w <= 0. || h <= 0. { return; }
+    let r = corner.min(w * 0.5).min(h * 0.5);
+    let (right, bottom) = (x + w, y + h);
+    game.native_quad(batch, [[x + r, y], [right - r, y], [right, y + r], [x, y + r]], color);
+    game.native_fill(batch, [x, y + r, w, h - 2. * r], color);
+    game.native_quad(batch, [[x, bottom - r], [right, bottom - r], [right - r, bottom], [x + r, bottom]], color);
+}
 
 fn panel_shape(game: &Game<'_>, batch: &mut HudBatch, rect: [f32; 4], fill: u32, edge: u32) {
     let [x, y, w, h] = rect;
-    if w <= 0. || h <= 0. {
-        return;
-    }
     if w < 5. || h < 5. {
-        game.native_fill(batch, rect, fill);
+        if w > 0. && h > 0. { game.native_fill(batch, rect, fill); }
         return;
     }
-    game.native_fill(batch, [x + 1., y, w - 2., h], fill);
-    game.native_fill(batch, [x, y + 1., 1., h - 2.], fill);
-    game.native_fill(batch, [x + w - 1., y + 1., 1., h - 2.], fill);
-    for rect in [[x + 2., y, w - 4., 1.], [x + 2., y + h - 1., w - 4., 1.],
-        [x, y + 2., 1., h - 4.], [x + w - 1., y + 2., 1., h - 4.]] {
-        game.native_fill(batch, rect, edge);
-    }
+    bevel(game, batch, rect, 3., edge);
+    bevel(game, batch, [x + 1., y + 1., w - 2., h - 2.], 2., fill);
 }
 
 pub(super) fn ui_panel(game: &Game<'_>, batch: &mut HudBatch, rect: [f32; 4]) {
     let [x, y, w, h] = rect;
-    game.native_fill(batch, [x + 2., y + 3., w, h], 0x55070e17);
+    bevel(game, batch, [x - 1., y + 2., w + 2., h + 2.], 5., 0x40070d11);
+    bevel(game, batch, [x, y + 1., w, h + 1.], 4., 0x52070d11);
     panel_shape(game, batch, rect, UI_SURFACE, UI_EDGE);
 }
 
@@ -2314,12 +2457,16 @@ pub(super) fn ui_button(
     let [x, y, w, h] = rect;
     let hover = enabled && inside(mouse, rect);
     let (fill, edge, text) = if !enabled {
-        (0xff162332, 0xff293e50, 0xff8ca2b5)
+        (0xff182328, 0xff303b40, 0xff8a9aa0)
     } else {
         match style {
-            ButtonStyle::Plain => (if hover {UI_HOVER} else {UI_ROW}, UI_EDGE, UI_TEXT),
-            ButtonStyle::Current => (UI_SELECTED, UI_ACCENT, UI_TEXT),
-            ButtonStyle::Primary => (if hover {0xffa0f5e2} else {UI_ACCENT}, UI_ACCENT, UI_INPUT),
+            ButtonStyle::Plain => (
+                if hover { UI_HOVER } else { UI_ROW },
+                if hover { 0xff6b7c82 } else { UI_EDGE },
+                UI_TEXT,
+            ),
+            ButtonStyle::Current => (if hover { 0xff544733 } else { UI_SELECTED }, UI_ACCENT, UI_ACCENT),
+            ButtonStyle::Primary => (if hover { 0xffffe7af } else { UI_ACCENT }, UI_ACCENT, UI_INPUT),
             ButtonStyle::Confirm => (if hover {0xff624238} else {0xff492f2d}, UI_WARNING, UI_WARNING),
         }
     };
@@ -2608,15 +2755,25 @@ fn focus_waypoint(state: &mut State, key: u64) -> Option<Dimension> {
 
 // Apply after the normal dimension/mode transition so it cannot recenter on
 // the player and overwrite the requested waypoint on the following frame.
-fn apply_map_focus(state: &mut State, large: bool, selected: Dimension) {
+fn apply_map_focus(state: &mut State, large: bool, selected: Dimension, animate: bool, same_view: bool) {
     if large
         && let Some(spot) = state.map_focus.take()
         && spot.dimension == selected
     {
-        state
-            .camera
-            .snap([f64::from(spot.x) + 0.5, f64::from(spot.z) + 0.5]);
-        state.frame = None;
+        let target = [f64::from(spot.x) + 0.5, f64::from(spot.z) + 0.5];
+        let visible = same_view && state.frame.as_ref().is_some_and(|frame| {
+            let [u, v] = frame.view.screen_at(target);
+            (0.15..=0.85).contains(&(u / frame.view.width as f64))
+                && (0.15..=0.85).contains(&(v / frame.view.height as f64))
+        });
+        if animate && visible {
+            state.camera.glide_to(target);
+        } else {
+            state.camera.snap(target);
+            state.orbit_fit = true;
+            state.frame = None;
+        }
+        state.waypoint_pulse = animate.then(|| (spot, Instant::now()));
     }
 }
 
@@ -2711,7 +2868,7 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         let mark = waypoint_argb(if waypoint.color == 0 { 0xb9d0dc } else { waypoint.color });
         panel_shape(game, batch, chip, UI_INPUT, mark);
         if waypoint.icon == runtime::WaypointIcon::Skull {
-            draw_skull(game, batch, [chip[0]+12., chip[1]+12.], 14.);
+            draw_skull(game, batch, [chip[0]+12., chip[1]+12.], 14., 0xffe9e6dc);
         }
         let letter = waypoint_text(state, index, waypoint);
         if waypoint.icon == runtime::WaypointIcon::Letter {
@@ -3053,9 +3210,7 @@ fn waypoint_at_pointer<'a>(
             if waypoint.dimension != view.dimension || !waypoint_on_map(game, state, waypoint, show_hidden_on_map(game, view.large)) {
                 return false;
             }
-            let pixel = view.screen_at([f64::from(waypoint.x) + 0.5, f64::from(waypoint.z) + 0.5]);
-            let x = rect[0] + pixel[0] as f32 * rect[2] / view.width as f32;
-            let y = rect[1] + pixel[1] as f32 * rect[3] / view.height as f32;
+            let [x, y] = waypoint_position(view, rect, waypoint);
             let letter = waypoint_text(state, *index, waypoint);
             let radius = if waypoint.icon == runtime::WaypointIcon::Letter {
                 (game.map_text_width(&letter) + 4.).max(14.) / 2.
@@ -3118,11 +3273,20 @@ fn world_box_segments(view: &View, rect: [f32; 4], bounds: [f64; 4]) -> Vec<Scre
 fn draw_world_box(
     game: &Game<'_>,
     batch: &mut HudBatch,
+    state: &State,
     view: &View,
     rect: [f32; 4],
     bounds: [f64; 4],
     color: u32,
 ) {
+    if view.relief.is_some() {
+        let [x,z,x1,z1] = bounds;
+        let corners = [[x,z],[x1,z],[x1,z1],[x,z1]];
+        for i in 0..4 {
+            draw_ground_line(game, batch, state, view, rect, [corners[i], corners[(i+1)%4]], color);
+        }
+        return;
+    }
     draw_segments(
         game,
         batch,
@@ -3130,6 +3294,58 @@ fn draw_world_box(
         &world_box_segments(view, rect, bounds),
         color,
     );
+}
+
+fn overlay_pixel(rect: [f32; 4], [x,y,_,_]: [f64; 4]) -> [f32; 2] {
+    [rect[0] + (x as f32 + 0.5) * rect[2], rect[1] + (y as f32 + 0.5) * rect[3]]
+}
+
+fn paint_orbit_polygon(
+    game: &Game<'_>, batch: &mut HudBatch, view: &View, rect: [f32; 4],
+    corners: &[[f64; 3]; 4], color: u32,
+) {
+    let polygon = maps::orbit_overlay(view, corners);
+    let Some((&first, rest)) = polygon.split_first() else { return };
+    for triangle in rest.windows(2) {
+        let points = [first, triangle[0], triangle[1], triangle[1]].map(|p| overlay_pixel(rect, p));
+        game.native_quad(batch, points, color);
+    }
+}
+
+fn draw_ground_line(
+    game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View,
+    rect: [f32; 4], [start,end]: [[f64; 2]; 2], color: u32,
+) {
+    let count = (((end[0]-start[0]).hypot(end[1]-start[1]) / 4.).ceil() as usize).clamp(1, 128);
+    let mut last = None;
+    for i in 0..=count {
+        let t = i as f64 / count as f64;
+        let point = [0,1].map(|axis| start[axis] + (end[axis]-start[axis])*t);
+        let next = orbit_surface(game, state, point).map(|y| [point[0], y + 0.04, point[1]]);
+        if let Some(a) = last && let Some(b) = next
+            && let Some([first,last]) = maps::orbit_segment(view, [a,b])
+        {
+            draw_line(game, batch, overlay_pixel(rect, first), overlay_pixel(rect, last), rect, color);
+        }
+        last = next;
+    }
+}
+
+fn paint_orbit_claim(
+    game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View,
+    rect: [f32; 4], [x,z]: [i64; 2], (fill,border): (u32,u32),
+) {
+    for dz in [0.,4.,8.,12.] {
+        for dx in [0.,4.,8.,12.] {
+            let [left, top] = [x as f64 + dx, z as f64 + dz];
+            let sample = |[x,z]: [f64; 2]| orbit_surface(game, state, [x - 0.01, z - 0.01])
+                .map(|height| [x, height + 0.04, z]);
+            let [Some(a),Some(b),Some(c),Some(d)] =
+                [[left,top],[left+4.,top],[left+4.,top+4.],[left,top+4.]].map(sample) else { continue };
+            paint_orbit_polygon(game,batch,view,rect,&[a,b,c,d],fill);
+        }
+    }
+    draw_world_box(game,batch,state,view,rect,[x as f64,z as f64,x as f64+16.,z as f64+16.],border);
 }
 
 fn claim_colors(game: &Game<'_>, large: bool, own: bool) -> (u32, u32) {
@@ -3163,20 +3379,28 @@ fn draw_claims(game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View
         (chunk.0 == view.dimension).then_some((chunk, claim.is_own()))
     });
     let opac = state.opac.chunks(view.dimension, min, max).filter_map(|chunk| {
+        if state.claims.contains_key(&chunk) { return None; }
         let (owner, _) = state.opac.owner(chunk)?;
         Some((chunk, owner == game.own_uuid()))
     });
     for ((_, x, z), own) in native.chain(opac) {
         if !own && !show_other { continue; }
-        if view.relief.as_ref().is_some_and(|r| r.coverage.detailed_tile(view.dimension,view.layer,[x,z]).is_some()) { continue; }
+        if view.relief.as_ref().is_some_and(|r| {
+            r.camera.is_none() && r.coverage.detailed_tile(view.dimension, view.layer, [x, z]).is_some()
+        }) { continue; }
         let [x, z] = [i64::from(x) * 16, i64::from(z) * 16];
         if x + 16 < region[0] || z + 16 < region[1] || x > region[0] + region[2] || z > region[1] + region[3] {
             continue;
         }
-        let points = maps::terrain_polygon(view, [x, z, 16, 16], [0.; 4]);
+        let (fill, border) = if own { own_colors } else { other_colors };
+        if view.relief.is_some() {
+            paint_orbit_claim(game,batch,state,view,rect,[x,z],(fill,border));
+            continue;
+        }
+        let height = view.terrain_height([(x + 8) as i32, (z + 8) as i32]);
+        let points = maps::terrain_polygon_at_height(view, [x, z, 16, 16], [0.; 4], height);
         let points: Vec<_> = points.into_iter().map(|p| [rect[0]+(p[0] as f32+0.5)*rect[2], rect[1]+(p[1] as f32+0.5)*rect[3]]).collect();
         if points.len() < 3 { continue; }
-        let (fill, border) = if own { own_colors } else { other_colors };
         for i in 1..points.len()-1 {
             game.native_quad(batch, [points[0], points[i], points[i+1], points[i+1]], fill);
         }
@@ -3468,6 +3692,9 @@ pub(super) fn draw_line(
     rect: [f32; 4],
     color: u32,
 ) {
+    if from.into_iter().chain(to).any(|axis| !axis.is_finite()) {
+        return;
+    }
     let [x0, y0, x1, y1] = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
@@ -3672,10 +3899,11 @@ fn draw_world_waypoints(
             10.
         };
         let start = batch.vertices.len();
-        let marker_color = waypoint_argb(waypoint.color);
+        let flash = death_flash(game, state, waypoint);
+        let marker_color = flash.unwrap_or_else(|| waypoint_argb(waypoint.color));
         panel_shape(game, batch, [x - width/2. - 1., y - 6., width + 2., 12.],UI_INPUT,marker_color);
         if waypoint.icon == runtime::WaypointIcon::Skull {
-            draw_skull(game, batch, [x, y], 9.5);
+            draw_skull(game, batch, [x, y], 9.5, flash.unwrap_or(0xffe9e6dc));
         } else {
             game.map_text(
                 batch,
@@ -3772,6 +4000,117 @@ fn waypoint_identity(identity: &super::minimap_compat::ClientState) -> Option<St
 
 static DEATH_CAPTURE: Mutex<runtime::DeathCapture> = Mutex::new(runtime::DeathCapture::new());
 
+struct DeathDrop {
+    id: u32,
+    stack: horizon_client::items::ItemStack,
+    heading: f32,
+}
+
+struct DeathEffect {
+    location: runtime::DeathLocation,
+    observed: Instant,
+    respawned: Option<Instant>,
+    revealed: Option<Instant>,
+    drops: Vec<DeathDrop>,
+    inventory: Option<BTreeSet<String>>,
+}
+
+impl DeathEffect {
+    fn new(location: runtime::DeathLocation) -> Self {
+        Self { location, observed: Instant::now(), respawned: None, revealed: None, drops: Vec::new(), inventory: None }
+    }
+
+    fn marks(&self, waypoint: &Waypoint) -> bool {
+        waypoint.icon == runtime::WaypointIcon::Skull
+            && self.location == (waypoint.dimension, [waypoint.x, waypoint.y, waypoint.z])
+    }
+
+    fn collect(&mut self, game: &Game<'_>, dimension: Dimension) {
+        if self.location.0 != dimension || self.observed.elapsed() >= Duration::from_secs(3)
+            || self.drops.len() >= 12 || self.revealed.is_some()
+        {
+            return;
+        }
+        let [x,y,z] = self.location.1.map(f64::from);
+        for item in game.dropped.iter().filter(|item| item.ticks <= 60) {
+            let p = item.position;
+            if item.stack.count == 0
+                || self.inventory.as_ref().is_some_and(|items| !items.contains(item.stack.item.as_ref()))
+                || (p.x-x-0.5).powi(2) + (p.y-y).powi(2) + (p.z-z-0.5).powi(2) > 25.
+                || self.drops.iter().any(|drop| drop.id == item.id)
+            {
+                continue;
+            }
+            let [vx,vz] = [item.velocity.x, item.velocity.z];
+            let heading = if vx.hypot(vz) > 0.02 {
+                vz.atan2(vx) as f32
+            } else {
+                self.drops.len() as f32 * 2.399_963_1
+            };
+            self.drops.push(DeathDrop { id: item.id, stack: item.stack.clone(), heading });
+            if self.drops.len() == 12 { break; }
+        }
+    }
+}
+
+fn death_flash(game: &Game<'_>, state: &State, waypoint: &Waypoint) -> Option<u32> {
+    let effect = state.death_effect.as_ref().filter(|effect| effect.marks(waypoint))?;
+    runtime::death_flash(effect.respawned?.elapsed(), game.map_option("world_reduce_motion") == Some(1))
+}
+
+fn reveal_death_drops(game: &Game<'_>, state: &mut State) {
+    if state.mode != Mode::Map || game.mod_screen() != Some(runtime::MOD_ID)
+        || game.map_option("world_map_waypoints") == Some(0)
+    {
+        return;
+    }
+    let Some(effect) = &state.death_effect else { return };
+    if effect.revealed.is_some() || effect.drops.is_empty() || effect.respawned.is_none() {
+        return;
+    }
+    let Some(frame) = &state.frame else { return };
+    let view = &frame.view;
+    if !view.large || view.session != state.session || view.dimension != effect.location.0
+        || state.camera.zoom > 0.5
+    {
+        return;
+    }
+    let Some(waypoint) = state.waypoints.iter().find(|point| effect.marks(point) && waypoint_on_map(game, state, point, false))
+    else { return };
+    let [x,y] = view.screen_at_height([f64::from(waypoint.x) + 0.5, f64::from(waypoint.z) + 0.5],
+        Some(waypoint.y.saturating_sub(1)));
+    if (0.03..0.97).contains(&(x / view.width as f64)) && (0.03..0.97).contains(&(y / view.height as f64))
+        && let Some(effect) = &mut state.death_effect
+    {
+        effect.revealed = Some(Instant::now());
+    }
+}
+
+fn draw_death_drops(
+    game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View, rect: [f32; 4], waypoint: &Waypoint,
+) {
+    let Some(effect) = state.death_effect.as_ref().filter(|effect| effect.marks(waypoint)) else { return };
+    let Some(revealed) = effect.revealed else { return };
+    let elapsed = revealed.elapsed().as_secs_f32();
+    if elapsed >= 2.4 { return; }
+    let center = waypoint_position(view, rect, waypoint);
+    let reduced = game.map_option("world_reduce_motion") == Some(1);
+    let fade = ((2.4 - elapsed) / 0.55).clamp(0., 1.);
+    for (i, drop) in effect.drops.iter().enumerate() {
+        let progress = if reduced { 1. } else { ((elapsed - i as f32 * 0.025) / 0.8).clamp(0., 1.) };
+        if progress == 0. { continue; }
+        let spread = 1. - (1. - progress).powi(2);
+        let (s,c) = (drop.heading + view.angle as f32).sin_cos();
+        let radius = (26. + (i % 4) as f32 * 8.) * spread;
+        let bounce = 44. * progress * (1. - progress);
+        let at = [center[0] + c * radius - 6., center[1] + s * radius * 0.7 - bounce - 6.];
+        if !inside(at, rect) || !inside([at[0]+12., at[1]+12.], rect) { continue; }
+        let start = batch.vertices.len();
+        game.native_item_stack(batch, &drop.stack, at, 12.);
+        set_opacity(batch, start, (fade * 100.) as u8);
+    }
+}
+
 fn protocol_death(position: Option<&horizon_protocol::packets::play::GlobalPos>) -> Option<runtime::DeathLocation> {
     let position = position?;
     let dimension = Dimension::from_id(&position.dimension);
@@ -3782,14 +4121,21 @@ fn record_death(game: &Game<'_>, world: &str, (dimension, [x, y, z]): runtime::D
     let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
     if !controller.settings().death_waypoints { return; }
     let biome = known_biome(game, dimension, [x, y, z]);
-    if controller.add_death_waypoint(world, dimension, x, y, z, biome.as_deref()) {
-        let mut state = state();
-        if state.world == world {
-            state.deaths_outside_reach.clear();
-            if game.map_option("auto_subworld_on_death") != Some(0) {
-                change_waypoint_group(game, &mut state, None);
-            }
-        }
+    let added = controller.add_death_waypoint(world, dimension, x, y, z, biome.as_deref());
+    let mut state = state();
+    if state.world != world { return; }
+    let location = (dimension, [x,y,z]);
+    let mut effect = state.death_effect.take().filter(|entry| {
+        entry.respawned.is_none() && entry.location.0 == dimension
+            && entry.location.1.into_iter().zip(location.1).all(|(a,b)| a.abs_diff(b) <= 4)
+    }).unwrap_or_else(|| DeathEffect::new(location));
+    effect.location = location;
+    effect.respawned = Some(Instant::now());
+    effect.collect(game, dimension);
+    state.death_effect = Some(effect);
+    state.deaths_outside_reach.clear();
+    if added && game.map_option("auto_subworld_on_death") != Some(0) {
+        change_waypoint_group(game, &mut state, None);
     }
 }
 
@@ -3845,8 +4191,17 @@ pub(super) fn client_packet(
             let dimension = Dimension::from_id(player.dimension);
             if dimension != Dimension::Player {
                 let fallback = [player.x, player.y, player.z].map(|value| value.floor() as i32);
-                DEATH_CAPTURE.lock().unwrap_or_else(|error| error.into_inner())
-                    .combat(world, (dimension, fallback));
+                let location = (dimension, fallback);
+                DEATH_CAPTURE.lock().unwrap_or_else(|error| error.into_inner()).combat(world.clone(), location);
+                let mut state = state();
+                if state.world == world {
+                    let mut effect = DeathEffect::new(location);
+                    let slots = game.inventory.iter().chain(std::iter::once(&game.offhand)).chain(game.equipment.iter());
+                    effect.inventory = Some(slots.flatten().filter(|stack| stack.count > 0)
+                        .map(|stack| stack.item.to_string()).collect());
+                    effect.collect(game, dimension);
+                    state.death_effect = Some(effect);
+                }
             }
         }
         _ => {}
@@ -4143,6 +4498,33 @@ pub(super) fn sample_chunk_tile(
     (base, alternate)
 }
 
+fn orbit_surface(game: &Game<'_>, state: &State, [x, z]: [f64; 2]) -> Option<f64> {
+    let [x, z] = [x.floor() as i32, z.floor() as i32];
+    let key = (x.div_euclid(16), z.div_euclid(16));
+    let chunk = game.world.chunks.get(&key).map(Arc::as_ref)
+        .or_else(|| state.geometry.as_ref()?.chunk(key))?;
+    Some(f64::from(chunk.world_surface(x.rem_euclid(16), z.rem_euclid(16), |id| {
+        game.res.facts().is_air(horizon_world::registry::BlockStateId(id))
+    })))
+}
+
+fn orbit_camera(game: &Game<'_>, state: &mut State, view: &View, height: f64, dt: f64) -> maps::WorldCamera {
+    let blend = 1. - (-16. * dt.clamp(0., 0.25)).exp();
+    let previous = state.orbit_height.unwrap_or(height);
+    let reference = if (previous - height).abs() > 48. { height } else { previous + (height - previous) * blend };
+    state.orbit_height = Some(reference);
+    let pitch = state.orbit_display[1];
+    let distance = (view.span[1] * 0.72).max(20. / pitch.cos());
+    let camera = |distance| maps::WorldCamera::orbit(view.center, reference, view.angle, pitch, distance, view.span[1]);
+    let [x, _, z] = camera(distance).position;
+    let roof = orbit_surface(game, state, [x, z]).unwrap_or(height).max(height);
+    let desired = distance.max((roof + 10. - reference) / pitch.cos());
+    let previous = state.orbit_distance.unwrap_or(desired);
+    let distance = (previous + (desired - previous) * blend).max((roof + 3. - reference) / pitch.cos());
+    state.orbit_distance = Some(distance);
+    camera(distance)
+}
+
 pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     let _timing = runtime::profiling::measure("client-frame");
     if !game.native_window() {
@@ -4150,6 +4532,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     }
     let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
     if !game.map_on(runtime::MOD_ID) {
+        if let Some(geometry) = &mut state().geometry { geometry.suspend(game); }
         if game.mod_screen() == Some(runtime::MOD_ID) {
             game.mod_screen_close(runtime::MOD_ID);
         }
@@ -4231,7 +4614,25 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         Err(std::sync::mpsc::TryRecvError::Empty) => None,
     }) {
         state.settings_import = None;
-        let message = match import.and_then(|data| super::minimap_compat::apply_xaero_settings(game,data)) {
+        match import {
+            Ok(mut import) => {
+                super::minimap_compat::prepare_xaero_settings(game, &mut import);
+                state.import_preview = Some(import);
+                state.info_scroll = 0;
+                state.waypoint_search_focus = false;
+                state.server_world_focus = false;
+                state.dragging = false;
+                state.orbit_drag = None;
+                state.info = None;
+                runtime::set_text_input(false);
+            }
+            Err(error) => state.notice = Some((error.to_string(), Instant::now())),
+        }
+    }
+    if std::mem::take(&mut state.confirm_settings_import)
+        && let Some(import) = state.import_preview.take()
+    {
+        let message = match super::minimap_compat::apply_xaero_settings(game, import) {
             Ok((applied,skipped,profile)) => {
                 state.xaero_radar_enabled=None;
                 state.xaero_profile=profile;
@@ -4336,6 +4737,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     state.portals = controller.maps.portals();
     let world = runtime::active_world(base_world.clone());
     if state.world != world {
+        if let Some(geometry) = &mut state.geometry { geometry.suspend(game); }
         controller.clear_temporary_waypoints(&state.world);
         let same_server = state.base_world == base_world && base_world.starts_with("server:");
         let keep_panel = same_server && state.map_panel == MapPanel::ServerWorlds
@@ -4358,6 +4760,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         };
         *state = State {
             waypoint_group: controller.active_waypoint_group(&world),
+            claims: if official_smp(game) { restore_claims(game, &world) } else { BTreeMap::new() },
             world,
             base_world,
             server_world_signal: state.server_world_signal.take(),
@@ -4377,13 +4780,14 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         controller.maps.reset(next);
     }
     let claim_replies = map_claims::take_replies();
-    if official_smp(game) {
+    if official_smp(game) && !claim_replies.is_empty() {
         for reply in claim_replies {
             if let map_claims::Reply::Own(own) = &reply {
                 log::info!("[{}] Synced {} owned chunks from Horizon SMP", runtime::MOD_ID, own.len());
             }
             map_claims::apply(&mut state.claims, reply);
         }
+        state.claim_snapshot = snapshot_claims(&state);
     }
     let enabled = game.map_option("use_xaero_radar") == Some(1);
     if state.xaero_radar_enabled != Some(enabled) {
@@ -4419,6 +4823,25 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     poll_cache_import(&mut state);
     state.waypoints = controller.waypoints(&state.world);
     let dimension = Dimension::from_id(player.dimension);
+    if let Some(effect) = &mut state.death_effect {
+        effect.collect(game, dimension);
+        if effect.respawned.is_some_and(|start| start.elapsed() > Duration::from_secs(300)) {
+            state.death_effect = None;
+        }
+    }
+    let pack = game.block_sprites_version();
+    if state.geometry.as_ref().is_none_or(|geometry| !geometry.matches(dimension, pack)) {
+        if let Some(geometry) = &mut state.geometry { geometry.suspend(game); }
+        state.geometry = Geometry::new(game, &state.world, dimension, pack);
+    }
+    if let Some(json) = state.claim_snapshot.take() {
+        if let Some(geometry) = &state.geometry {
+            let path = claims_file(game, &state.world);
+            state.claim_snapshot = geometry.persist_claims(path, json, state.session).err();
+        } else {
+            state.claim_snapshot = Some(json);
+        }
+    }
     controller.maps.configure(
         state.session,
         &state.world,
@@ -4498,6 +4921,16 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     }
     if dimension != Dimension::Player && game.screen != super::Screen::Dead {
         let at = [player.x,player.y,player.z];
+        if let Some(key) = state.tracked_death {
+            match death_point(&state, key) {
+                Some(point) if point.dimension == dimension && runtime::death_waypoint_reached(at, point) => {
+                    state.tracked_death = None;
+                    state.death_arrived = Some(Instant::now());
+                }
+                None => state.tracked_death = None,
+                _ => {}
+            }
+        }
         let mut reached = Vec::new();
         let mut previous = std::mem::take(&mut state.destinations);
         let mut destinations = BTreeMap::new();
@@ -4539,7 +4972,10 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     }
     .resolve(dimension);
     let position = dimension.convert(selected, [player.x, player.z]);
-    if selected != state.selected || large != state.large {
+    let same_view = selected == state.selected && large == state.large;
+    if !same_view {
+        state.export_corner = None;
+        state.waypoint_pulse = None;
         if large!=state.large {
             state.map_opened=large.then(Instant::now);
             state.orbit_drag=None;
@@ -4554,7 +4990,14 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     if !large {
         state.camera.follow(position);
     }
-    apply_map_focus(&mut state, large, selected);
+    let animate = game.map_option("world_reduce_motion") != Some(1);
+    state.waypoint_panel_offset = match state.waypoint_panel_opened {
+        Some(opened) if animate && state.map_panel == MapPanel::Waypoints => {
+            8. * (1. - opened.elapsed().as_secs_f32() / 0.15).clamp(0., 1.).powi(2)
+        }
+        _ => 0.,
+    };
+    apply_map_focus(&mut state, large, selected, animate, same_view);
     let dt = elapsed.as_secs_f64();
     state.camera.advance(dt);
     state.marker = maps::follow_point(state.marker, position, dt);
@@ -4859,6 +5302,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         let budget=if game.map_option("map_fast_writes")==Some(1) {1400}else{800};
         let chunk_budget=if budget>800 {8}else{4};
         for (pos, weak) in chunks {
+            if collection_start.elapsed() >= Duration::from_micros(budget) && attempted > 0 { break; }
             if limited && ((pos.0-cx).abs()>write_radius || (pos.1-cz).abs()>write_radius) {
                 continue;
             }
@@ -4866,8 +5310,8 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
                 let known=coverage.detailed_at(dimension,layer,[pos.0*16,pos.1*16]);
                 if (known && !update) || (!known && !load) {continue;}
             }
-            if attempted > 0 && collection_start.elapsed() >= Duration::from_micros(budget) {
-                break;
+            if !large && load && let Some(geometry) = &mut state.geometry {
+                geometry.record(game, pos);
             }
             let visible = requested
                 .as_ref()
@@ -4991,17 +5435,58 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             round: !large && settings.round,
             large,
         };
-        let tilt = large && selected_layer == Layer::Surface && game.map_option("world_relief") != Some(0);
-        let mut prepared = view.clone();
-        if tilt && state.camera.zoom.min(state.camera.zoom_target) <= CLOSE_ZOOM {
-            // The worker prepares north-up, but a rotated view needs the terrain
-            // beyond its corners and behind tall surface columns.
-            let extent = span[0].hypot(span[1] / state.orbit_pitch.cos())
-                + 2. * maps::RELIEF_HEIGHT_LIMIT * state.orbit_pitch.tan();
-            prepared.width = (width as f64 * extent / span[0]).ceil() as usize;
-            prepared.height = (height as f64 * extent / span[1]).ceil() as usize;
-            prepared.span = [extent; 2];
+        let mut view = view;
+        let fit_requested = large && std::mem::take(&mut state.orbit_fit);
+        let wants_3d = large && map_covers_world(&state) && selected_layer == Layer::Surface
+            && selected == dimension && game.map_option("world_relief") == Some(1)
+            && !game.studio.flying() && game.screenshot_sequence.is_none();
+        if wants_3d {
+            let wide = view.span[0].max(view.span[1]);
+            let min_zoom = if game.map_option("world_unlimited_zoom_in") == Some(1) { 0.0125 } else { 0.025 };
+            let max = 144_f64.max(wide * min_zoom / state.camera.zoom);
+            let mut width = wide;
+            if fit_requested && wide > max {
+                let zoom = (state.camera.zoom * max * 0.9 / wide).max(min_zoom);
+                view.span = view.span.map(|span| span * zoom / state.camera.zoom);
+                state.camera.snap_zoom(zoom);
+                state.orbit_distance = None;
+                width = view.span[0].max(view.span[1]);
+            }
+            let already_3d = state.frame.as_ref().is_some_and(|frame| frame.view.relief.is_some());
+            let within_zoom = width <= max * if already_3d { 1.1 } else { 1. };
+            if let Some(geometry) = &mut state.geometry {
+                if within_zoom { geometry.present(game, view.center); } else { geometry.suspend(game); }
+            }
+            let mut height = within_zoom.then(|| orbit_surface(game, &state, view.center)).flatten();
+            if height.is_some() || !within_zoom || !already_3d {
+                state.orbit_loading = None;
+            } else if state.orbit_loading.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(300) {
+                height = state.orbit_height;
+            }
+            if let Some(height) = height {
+                let blend = 1. - (-20. * dt.clamp(0., 0.25)).exp();
+                state.orbit_display[0] += (state.orbit_angle - state.orbit_display[0]) * blend;
+                state.orbit_display[1] += (state.orbit_pitch - state.orbit_display[1]) * blend;
+                view.angle = state.orbit_display[0];
+                let camera = orbit_camera(game, &mut state, &view, height, dt);
+                view.relief = Some(maps::Relief {
+                    pitch: state.orbit_display[1],
+                    reference: state.orbit_height.unwrap_or(height),
+                    stride: 1,
+                    coverage: controller.maps.coverage(),
+                    camera: Some(camera),
+                });
+            }
+        } else {
+            state.orbit_height = None;
+            state.orbit_distance = None;
+            state.orbit_loading = None;
+            if let Some(geometry) = &mut state.geometry { geometry.suspend(game); }
         }
+        // Keep preparing a flat cache view so switching back to 2D is immediate.
+        let mut prepared = view.clone();
+        prepared.angle = if large { 0. } else { prepared.angle };
+        prepared.relief = None;
         let mut target = prepared.clone();
         target.center = state.camera.target;
         if large {
@@ -5009,27 +5494,6 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             target.span = prepared.span.map(|size| size * ratio);
         }
         controller.maps.request_ahead(prepared, target);
-        let mut view = view;
-        let tilt = if tilt { ((CLOSE_ZOOM - state.camera.zoom) / 0.085).clamp(0., 1.) } else { 0. };
-        if tilt > 0. {
-            let coverage = controller.maps.coverage();
-            let [x,z] = view.center.map(|axis| axis.floor() as i32);
-            let height = [[x,z],[x+8,z],[x-8,z],[x,z+8],[x,z-8]].into_iter()
-                .find_map(|point| coverage.detailed_height(view.dimension, view.layer, point))
-                .unwrap_or_else(|| if view.dimension == dimension { player.y.floor() as i32 - 1 } else { 64 });
-            let height = f64::from(height);
-            let previous = state.orbit_height.unwrap_or(height);
-            let reference = if (previous - height).abs() > 48. { height }
-                else { previous + (height - previous) * (1. - (-14. * dt.clamp(0., 0.25)).exp()) };
-            state.orbit_height = Some(reference);
-            view.angle = state.orbit_angle * tilt;
-            let pitch = state.orbit_pitch * tilt;
-            let size = (span[0] * span[1] / pitch.cos() / 24_000.).sqrt().ceil() as u32;
-            let stride = size.clamp(1, 4).next_power_of_two() as i32;
-            view.relief = Some(maps::Relief { pitch, reference, stride, coverage });
-        } else {
-            state.orbit_height = None;
-        }
         current_view = Some(view);
     }
     if let Some(image) = controller.maps.frame()
@@ -5057,8 +5521,10 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             })
         } else if let Some(view) = current_view.filter(|view| view.large) {
             let mut view = complete_map_view(view, &image.view);
-            view.angle = 0.;
-            view.relief = None;
+            if view.relief.as_ref().is_none_or(|relief| relief.camera.is_none()) {
+                view.angle = 0.;
+                view.relief = None;
+            }
             Arc::new(maps::Frame {
                 raster_source: Some(image.clone()),
                 serial: image.serial,
@@ -5091,9 +5557,9 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
                                 "texture-transfer",
                                 Duration::ZERO,
                                 1,
-                                page.pixels.len() as u64,
+                                (page.pixels.len() + page.width * 4) as u64,
                             );
-                            super::minimap_pages::with_filter(
+                            super::minimap_pages::terrain(
                                 page.width as u32,
                                 page.height as u32,
                                 page.pixels.clone(),
@@ -5106,13 +5572,15 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         } else {
             state.page_images.clear();
         }
-        if next.view.large && state.camera.zoom <= CLOSE_ZOOM && next.view.layer == Layer::Surface
+        let live = next.view.relief.as_ref().is_some_and(|relief| relief.camera.is_some());
+        if !live && next.view.large && state.camera.zoom <= CLOSE_ZOOM && next.view.layer == Layer::Surface
             && next.view.dimension == dimension && game.map_option("world_high_detail") != Some(0)
         {
             state.detail.refresh(game, &next, &controller.maps.coverage());
         } else {
             state.detail.clear();
         }
+        if !live { state.detail.refresh_relief_sheet(&next); }
         let previous = if next.atlas.is_some() {
             state.frame.as_ref().and_then(|f| f.atlas.clone())
         } else {
@@ -5128,6 +5596,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             }
         });
     }
+    reveal_death_drops(game, &mut state);
     refresh_waypoint_labels(&mut state, controller.settings().waypoint_letters);
 }
 
@@ -5188,6 +5657,34 @@ pub(super) fn check_map_item(game:&mut Game<'_>,large:bool)->bool {
 }
 
 type InfoLine = (String, Option<u32>, Option<u32>);
+type SavedClaim = (String, i32, i32, Option<String>);
+
+fn claims_file(game: &Game<'_>, world: &str) -> std::path::PathBuf {
+    runtime::container::world_path(&game.native_data_dir(runtime::MOD_ID).join("claims"), world)
+        .with_extension("json")
+}
+
+fn restore_claims(game: &Game<'_>, world: &str) -> BTreeMap<map_claims::Chunk, Claim> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(claims_file(game, world)) else { return BTreeMap::new() };
+    let mut bytes = Vec::new();
+    if file.take(2 * 1024 * 1024).read_to_end(&mut bytes).is_err() { return BTreeMap::new(); }
+    let rows: Vec<SavedClaim> = serde_json::from_slice(&bytes).unwrap_or_default();
+    rows.into_iter().take(8192).filter_map(|(dimension,x,z,name)| {
+        let dimension = Dimension::from_id(&dimension);
+        (dimension != Dimension::Player && x.unsigned_abs() <= 1_875_000 && z.unsigned_abs() <= 1_875_000)
+            .then_some(((dimension,x,z), Claim::Other(name)))
+    }).collect()
+}
+
+fn snapshot_claims(state: &State) -> Option<String> {
+    let rows: Vec<_> = state.claims.iter().filter_map(|(&(dimension,x,z),claim)| {
+        let Claim::Other(name) = claim else { return None };
+        Some((dimension.id().to_owned(),x,z,name.clone()))
+    }).collect();
+    serde_json::to_string(&rows).ok()
+}
+
 fn claim_text(game: &Game<'_>, state: &State, key: map_claims::Chunk) -> Option<String> {
     let prefix = tr("Claim", "Приват", "Claim", "Parcela", "Claim");
     let own = tr("yours", "твой", "à toi", "tuya", "dein");
@@ -5406,6 +5903,7 @@ pub(super) fn gui_render_post(
     if missing_item(game,&state,false).is_some() {return;}
     let settings = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).settings();
     draw_world_waypoints(game, batch, &state, &settings);
+    draw_death_navigation(game, batch, &state);
     draw_tracked_in_world(game,batch);
 }
 
@@ -5630,7 +6128,7 @@ fn draw_paged_terrain(
         uv[1] -= (page * 64) as f32;
         let image = detailed.and_then(|(chunk, slot)| state.detail.picture(chunk, source, slot))
             .map_or(page_image, |image| {
-                uv = [0., 0., image.width as f32, image.height as f32];
+                uv = [0., 0., image.width as f32, image.height.saturating_sub(1) as f32];
                 image
             });
         if image.flags.blur {
@@ -5705,7 +6203,7 @@ fn draw_paged_terrain(
     visible
 }
 
-fn draw_chunk_grid(game: &Game<'_>, batch: &mut HudBatch, view: &View, rect: [f32; 4]) {
+fn draw_chunk_grid(game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View, rect: [f32; 4]) {
     let scale = (f64::from(rect[2]) / view.span[0]).min(f64::from(rect[3]) / view.span[1]);
     let width=if view.large {1.} else {f32::from(game.map_option("minimap_grid_width").unwrap_or(1))};
     let chunk_color=0x70000000|if view.large {0x525f70} else {game.map_color_option("minimap_grid_color").unwrap_or(0x525f70)};
@@ -5714,6 +6212,10 @@ fn draw_chunk_grid(game: &Game<'_>, batch: &mut HudBatch, view: &View, rect: [f3
             continue;
         }
         for line in view.grid_lines(spacing) {
+            if view.relief.is_some() {
+                draw_ground_line(game, batch, state, view, rect, line, color);
+                continue;
+            }
             let [mut from, mut to] = line.map(|point| world_screen(view, rect, point));
             if view.round {
                 let center = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
@@ -6126,10 +6628,14 @@ fn draw(
     let _timing = runtime::profiling::measure("hud-map");
     let settings = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).settings();
     let round = !large && settings.round;
-    if large {
+    let live = large && map_covers_world(state) && state.frame.as_ref().is_some_and(|frame| {
+        frame.view.dimension == state.selected && frame.view.session == state.session
+            && frame.view.relief.as_ref().is_some_and(|relief| relief.camera.is_some())
+    });
+    if large && !live {
         let background=if game.map_option("world_skip_render")==Some(1) {0xff181b20} else {0xef181b20};
         game.native_fill(batch,rect,background);
-    } else if let Some(opacity)=game.map_option("minimap_undiscovered").filter(|v|*v>0) {
+    } else if !large && let Some(opacity)=game.map_option("minimap_undiscovered").filter(|v|*v>0) {
         let color=(u32::from(opacity)*255/100)<<24 | 0x181b20;
         if round {
             let center=[rect[0]+rect[2]*0.5,rect[1]+rect[3]*0.5];
@@ -6139,7 +6645,7 @@ fn draw(
             };
             for i in 0..48 {game.native_quad(batch,[center,point(i),point(i+1),center],color);}
         } else {game.native_fill(batch,rect,color);}
-    } else if !round {
+    } else if !large && !round {
         game.native_fill(batch,rect,0xef181b20);
     }
     let valid = state.frame.as_ref().filter(|f| {
@@ -6149,10 +6655,8 @@ fn draw(
     });
     if let Some(frame) = valid {
         if let Some(mouse) = mouse {
-            let at = frame.view.block_at(
-                f64::from((mouse[0] - rect[0]) / rect[2]) * frame.view.width as f64,
-                f64::from((mouse[1] - rect[1]) / rect[3]) * frame.view.height as f64,
-            );
+            let at = hovered_block(game, state, &frame.view, rect, mouse)
+                .unwrap_or_else(|| frame.view.center.map(|axis| axis.floor() as i32));
             runtime::initialize(game.native_data_dir(runtime::MOD_ID))
                 .maps
                 .inspect(
@@ -6162,8 +6666,10 @@ fn draw(
                     at,
                 );
         }
-        let mut terrain_visible = frame.known > 0;
-        if let Some(atlas) = &frame.atlas {
+        let mut terrain_visible = live || frame.known > 0;
+        if live {
+            // Keep only the decorations from the map's flat renderer.
+        } else if let Some(atlas) = &frame.atlas {
             terrain_visible = false;
             if !atlas.pages.is_empty() {
                 terrain_visible = draw_paged_terrain(game, batch, state, frame, atlas, rect);
@@ -6238,9 +6744,12 @@ fn draw(
                 rect,
             );
         }
+        if large {
+            draw_exploration_overlay(game, batch, &frame.view, rect);
+        }
         draw_claims(game, batch, state, &frame.view, rect);
         if settings.chunk_grid {
-            draw_chunk_grid(game, batch, &frame.view, rect);
+            draw_chunk_grid(game, batch, state, &frame.view, rect);
         }
         if large && settings.footsteps {
             for &(dimension, [x, z]) in &state.footsteps {
@@ -6253,7 +6762,9 @@ fn draw(
                 }
             }
         }
-        draw_border(game, batch, &frame.view, rect, mouse);
+        if !live {
+            draw_border(game, batch, &frame.view, rect, mouse);
+        }
         if (game.map_option("slime_chunks") == Some(1) || state.slime_overlay || large && state.slime_preview)
             && let Some(seed) = state.slime_seed {
             draw_slime_chunks(game, batch, &frame.view, rect, seed);
@@ -6270,7 +6781,7 @@ fn draw(
             let radius=remote.sent_radius().saturating_sub(1);
             let x=(player.x.floor() as i32).div_euclid(16);
             let z=(player.z.floor() as i32).div_euclid(16);
-            draw_world_box(game,batch,&frame.view,rect,[
+            draw_world_box(game,batch,state,&frame.view,rect,[
                 f64::from((x-radius)*16),f64::from((z-radius)*16),
                 f64::from((x+radius+1)*16),f64::from((z+radius+1)*16),
             ],0x9f62d0ff);
@@ -6296,15 +6807,16 @@ fn draw(
             let hover = state
                 .menu
                 .map(|menu| menu.block)
-                .or_else(|| mouse.and_then(|mouse| hovered_block(&frame.view, rect, mouse)));
+                .or_else(|| mouse.and_then(|mouse| hovered_block(game, state, &frame.view, rect, mouse)));
             if let Some(block) = hover {
-                highlight(game, batch, &frame.view, rect, block);
+                highlight(game, batch, state, &frame.view, rect, block, mouse);
             }
             if let Some(menu) = state.menu {
                 let (chunk, region) = maps::chunk_region(menu.block);
                 draw_world_box(
                     game,
                     batch,
+                    state,
                     &frame.view,
                     rect,
                     [
@@ -6318,6 +6830,7 @@ fn draw(
                 draw_world_box(
                     game,
                     batch,
+                    state,
                     &frame.view,
                     rect,
                     [
@@ -6330,6 +6843,7 @@ fn draw(
                 );
             }
         }
+        if large { draw_death_route_on_map(game, batch, state, &frame.view, rect); }
         for (index, waypoint) in state
             .waypoints
             .iter()
@@ -6347,7 +6861,11 @@ fn draw(
                 waypoint,
                 &waypoint_text(state, index, waypoint),
                 if large {11.0*game.map_number("world_waypoint_symbol_scale").unwrap_or(1.) as f32}else{8.0*waypoint_scale(game,"waypoint_map_scale")},
+                death_flash(game, state, waypoint),
             );
+            if large && state.mode == Mode::Map {
+                draw_death_drops(game, batch, state, &frame.view, rect, waypoint);
+            }
             if !large { set_opacity(batch,start,game.map_option("waypoint_map_opacity").unwrap_or(100)); }
         }
         if let Some(player) = game.native_player() {
@@ -6388,8 +6906,13 @@ fn draw(
 }
 
 fn tab(width: f32, index: usize) -> [f32; 4] {
-    let w = ((width - 48.0) / 4.0).clamp(1.0, 100.0);
-    [8.0 + w * index as f32, 8.0, (w - 2.0).max(1.0), 24.0]
+    let w = ((width - 66.) / 4.).floor().clamp(1., 110.);
+    [13. + w * index as f32, 13., (w - 3.).max(1.), 26.]
+}
+
+fn map_tabs(width: f32) -> [f32; 4] {
+    let [x, _, w, _] = tab(width, 3);
+    [8., 8., x + w - 3., 36.]
 }
 
 fn information_rect(width: f32, height: f32) -> [f32; 4] {
@@ -6714,7 +7237,10 @@ fn draw_information(game: &Game<'_>, batch: &mut HudBatch, state: &State, menu: 
     );
 }
 
-fn export_map_png(game: &Game<'_>, state: &mut State, dimension: Dimension) {
+fn export_map_png(
+    game: &Game<'_>, state: &mut State, dimension: Dimension,
+    bounds: Option<([i32; 2], [i32; 2])>,
+) {
     if state.export.is_some() {
         return;
     }
@@ -6742,6 +7268,7 @@ fn export_map_png(game: &Game<'_>, state: &mut State, dimension: Dimension) {
         dimension,
         layer,
         regions: game.map_option("world_png_regions") == Some(1),
+        bounds,
         night: dimension == Dimension::Overworld && layer == Layer::Surface && game.map_option("world_png_night") == Some(1),
         max_edge: game.map_number("world_png_max_edge").unwrap_or(4096.) as u16,
         claims,
@@ -6763,13 +7290,177 @@ fn export_map_png(game: &Game<'_>, state: &mut State, dimension: Dimension) {
     state.notice = Some((text, Instant::now()));
 }
 
+const NAVIGATION_TOOLS: [usize; 3] = [0, 1, 4];
+// The right dock is laid out from the right edge inward.
+const MAP_TOOLS: [usize; 6] = [8, 7, 5, 6, 3, 2];
+
 fn map_tools(width: f32, height: f32, state: &State) -> impl Iterator<Item = (usize, [f32; 4])> + use<> {
     let server = state.base_world.starts_with("server:");
-    [width - 30., 8., 34., 60., 86., width - 56., 112., width - 82., width - 108.]
-        .into_iter().enumerate()
-        .filter(move |(i, _)| !matches!(*i, 5 | 7) || server)
-        .filter(move |(i, _)| *i != 8 || width >= 260.)
-        .map(move |(i, x)| (i, [x, height - 30., 22., 22.]))
+    let cell = move |id| match (id, width >= 960.) {
+        (0, true) => 96.,
+        (1, true) => 111.,
+        (2, true) => 116.,
+        (3, true) => 60.,
+        (4, true) => 138.,
+        (6, true) => 86.,
+        (8, _) if width >= 400. => 55.,
+        _ => 27.,
+    };
+    let y = height - 39.;
+    let left = NAVIGATION_TOOLS.into_iter().scan(13., move |x, id| {
+        let w = cell(id);
+        let rect = [*x, y, w, 26.];
+        *x += w + 3.;
+        Some((id, rect))
+    });
+    let right = MAP_TOOLS.into_iter()
+        .filter(move |id| server || !matches!(*id, 5 | 7))
+        .scan(width - 13., move |x, id| {
+            let w = cell(id);
+            *x -= w;
+            let rect = [*x, y, w, 26.];
+            *x -= 3.;
+            Some((id, rect))
+        });
+    left.chain(right)
+}
+
+fn map_dock(width: f32, height: f32, state: &State, navigation: bool) -> [f32; 4] {
+    let (start, end) = map_tools(width, height, state)
+        .filter(|(id, _)| NAVIGATION_TOOLS.contains(id) == navigation)
+        .fold((width, 0_f32), |(start, end), (_, [x, _, w, _])| {
+            (start.min(x), end.max(x + w))
+        });
+    [start - 5., height - 44., end - start + 10., 36.]
+}
+
+fn map_icon(game: &Game<'_>, batch: &mut HudBatch, [x, y]: [f32; 2], id: usize, color: u32) {
+    // Paths use a common 16-pixel grid and stroke weight.
+    let paths: &[&[[f32; 2]]] = match id {
+        0 => &[&[[8.,14.],[3.,9.],[3.,5.],[6.,2.],[10.,2.],[13.,5.],[13.,9.],[8.,14.]],
+            &[[7.,7.],[9.,7.]]],
+        1 => &[&[[1.,8.],[5.,8.]],&[[11.,8.],[15.,8.]],&[[8.,1.],[8.,5.]],&[[8.,11.],[8.,15.]],
+            &[[8.,5.],[11.,8.],[8.,11.],[5.,8.],[8.,5.]]],
+        2 => &[&[[2.,4.],[14.,4.]],&[[6.,2.],[6.,6.]],&[[2.,8.],[14.,8.]],
+            &[[11.,6.],[11.,10.]],&[[2.,12.],[14.,12.]],&[[5.,10.],[5.,14.]]],
+        3 => &[&[[8.,2.],[8.,10.]],&[[5.,7.],[8.,10.],[11.,7.]],
+            &[[2.,10.],[2.,14.],[14.,14.],[14.,10.]]],
+        4 => &[&[[5.,14.],[5.,11.],[2.,9.],[2.,5.],[5.,2.],[11.,2.],[14.,5.],
+            [14.,9.],[11.,11.],[11.,14.],[5.,14.]],
+            &[[5.,7.],[6.,7.]],&[[10.,7.],[11.,7.]],&[[8.,11.],[8.,14.]]],
+        5 => &[&[[8.,2.],[14.,5.],[8.,8.],[2.,5.],[8.,2.]],
+            &[[2.,8.],[8.,11.],[14.,8.]],&[[2.,11.],[8.,14.],[14.,11.]]],
+        6 => &[&[[2.,6.],[2.,13.],[14.,13.],[14.,6.],[2.,6.]],
+            &[[3.,3.],[13.,3.]],&[[6.,9.],[10.,9.]]],
+        7 => &[&[[2.,3.],[8.,2.],[14.,3.],[14.,9.],[11.,12.],[8.,14.],[5.,12.],[2.,9.],[2.,3.]],
+            &[[5.,8.],[7.,10.],[11.,6.]]],
+        8 => &[&[[8.,1.],[14.,5.],[14.,11.],[8.,15.],[2.,11.],[2.,5.],[8.,1.]],
+            &[[2.,5.],[8.,9.],[14.,5.]],&[[8.,9.],[8.,15.]]],
+        9 => &[&[[3.,8.],[13.,8.]]],
+        10 => &[&[[3.,8.],[13.,8.]],&[[8.,3.],[8.,13.]]],
+        _ => return,
+    };
+    for path in paths {
+        for segment in path.windows(2) {
+            let [a, b] = [segment[0], segment[1]];
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let half = 0.72 / dx.hypot(dy);
+            let [nx, ny] = [dy * half, -dx * half];
+            game.native_quad(batch, [[x+a[0]+nx, y+a[1]+ny], [x+b[0]+nx, y+b[1]+ny],
+                [x+b[0]-nx, y+b[1]-ny], [x+a[0]-nx, y+a[1]-ny]], color);
+        }
+    }
+}
+
+const DEATH_ROUTE_RED: u32 = 0xffff6d76;
+
+fn death_point(state: &State, key: u64) -> Option<&Waypoint> {
+    state.waypoints.iter().find(|point| {
+        point.icon == runtime::WaypointIcon::Skull && !point.options.disabled && point.key() == key
+    })
+}
+
+fn toggle_death_tracking(state: &mut State, key: u64) {
+    if death_point(state, key).is_none() { return; }
+    state.death_arrived = None;
+    let active = state.tracked_death != Some(key);
+    state.tracked_death = active.then_some(key);
+    let label = if active {
+        tr("Death location tracked", "Наведение к месту смерти включено", "Lieu de mort suivi",
+            "Lugar de muerte en seguimiento", "Navigation zum Todesort aktiv")
+    } else {
+        tr("Death tracking stopped", "Наведение выключено", "Guidage arrêté",
+            "Seguimiento detenido", "Navigation beendet")
+    };
+    state.notice = Some((label.to_owned(), Instant::now()));
+}
+
+fn draw_death_navigation(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
+    let target = state.tracked_death.and_then(|key| death_point(state, key));
+    let (label, arrow) = if let (Some(point), Some(player)) = (target, game.native_player()) {
+        if point.dimension != Dimension::from_id(player.dimension) {
+            (format!("{} · {}", point.name, point.dimension.label()), None)
+        } else {
+            let dx = f64::from(point.x) + 0.5 - player.x;
+            let dz = f64::from(point.z) + 0.5 - player.z;
+            let dy = (f64::from(point.y) - player.y).round() as i32;
+            let distance = waypoint_distance_text(game, dx.hypot(dz));
+            let label = if dy.abs() >= 3 {
+                format!("{} · {distance} · {} {}", point.name, if dy > 0 { "↑" } else { "↓" }, dy.unsigned_abs())
+            } else {
+                format!("{} · {distance}", point.name)
+            };
+            let arrow = runtime::death_bearing([dx,dz], f64::from(player.yaw))
+                .or_else(|| (dy != 0).then_some([0., -(dy.signum() as f32)]));
+            (label, arrow)
+        }
+    } else if state.death_arrived.is_some_and(|when| when.elapsed() < Duration::from_secs(3)) {
+        (tr("Death location reached", "Вы у места смерти", "Lieu de mort atteint",
+            "Has llegado al lugar de muerte", "Todesort erreicht").to_owned(), None)
+    } else {
+        return;
+    };
+    let label = fit_text(game, &label, (batch.width - 44.).max(1.));
+    let width = game.map_text_width(&label) + 32.;
+    let x = ((batch.width - width) / 2.).floor();
+    let y = (batch.height - 86.).max(4.);
+    panel_shape(game, batch, [x, y, width, 20.], UI_INPUT, DEATH_ROUTE_RED);
+    let (cx,cy) = (x + 12., y + 10.);
+    if let Some([dx,dy]) = arrow {
+        let tip = [cx + dx * 6., cy + dy * 6.];
+        let left = [cx - dx * 4. - dy * 4., cy - dy * 4. + dx * 4.];
+        let right = [cx - dx * 4. + dy * 4., cy - dy * 4. - dx * 4.];
+        game.native_quad(batch, [tip,left,right,right], DEATH_ROUTE_RED);
+    } else {
+        draw_skull(game, batch, [cx,cy], 11., DEATH_ROUTE_RED);
+    }
+    game.map_text(batch, &label, [x + 23., y + 6.], UI_TEXT, false);
+}
+
+fn draw_death_route_on_map(
+    game: &Game<'_>, batch: &mut HudBatch, state: &State, view: &View, rect: [f32; 4],
+) {
+    let Some(point) = state.tracked_death.and_then(|key| death_point(state, key)) else { return };
+    let Some(player) = game.native_player() else { return };
+    if point.dimension != view.dimension || point.dimension != Dimension::from_id(player.dimension)
+        || game.map_option("world_map_waypoints") == Some(0)
+    {
+        return;
+    }
+    let end = waypoint_position(view, rect, point);
+    if view.relief.is_none() {
+        let start = world_screen(view, rect, [player.x, player.z]);
+        draw_line(game, batch, start, end, rect, 0x88ff6d76);
+    }
+    if inside([end[0]-10., end[1]-10.], rect) && inside([end[0]+10., end[1]+10.], rect) {
+        let [x,y] = end;
+        for (from,to) in [
+            ([x-10.,y-5.],[x-10.,y+5.]), ([x+10.,y-5.],[x+10.,y+5.]),
+            ([x-5.,y-10.],[x+5.,y-10.]), ([x-5.,y+10.],[x+5.,y+10.]),
+        ] {
+            draw_line(game, batch, from, to, rect, DEATH_ROUTE_RED);
+        }
+    }
 }
 
 fn latest_death(state: &State) -> Option<&Waypoint> {
@@ -6777,14 +7468,21 @@ fn latest_death(state: &State) -> Option<&Waypoint> {
     deaths.clone().find(|point| point.options.purpose == 1).or_else(|| deaths.next())
 }
 
-fn map_panel_rows(height: f32) -> usize {
-    (((height - 182.) / 20.).floor() as usize).clamp(1, if height < 400. { 4 } else { 8 })
+fn map_panel_rows(height: f32, state: &State) -> usize {
+    let capacity = (((height - 182.) / 20.).floor() as usize).clamp(1, if height < 400. { 4 } else { 8 });
+    if state.map_panel == MapPanel::Waypoints {
+        // Size to the unfiltered list so typing in search leaves the field in place.
+        capacity.min(state.waypoints.len().max(1))
+    } else {
+        capacity
+    }
 }
 
-fn map_panel_rect(width: f32, height: f32) -> [f32; 4] {
+fn map_panel_rect(width: f32, height: f32, state: &State) -> [f32; 4] {
     let w = (width * 0.52).clamp(1., 228.);
-    let body = 20. * map_panel_rows(height) as f32 + 109.;
-    [width - w - 8., (height - 34. - body).max(36.), w, body]
+    let body = 20. * map_panel_rows(height, state) as f32 + 109.;
+    let offset = if state.map_panel == MapPanel::Waypoints { state.waypoint_panel_offset } else { 0. };
+    [width - w - 8. + offset, (height - 50. - body).max(48.), w, body]
 }
 
 fn map_panel_row(panel: [f32; 4], index: usize) -> [f32; 4] {
@@ -6812,7 +7510,7 @@ fn map_panel_waypoints<'a>(game: &Game<'_>, state: &'a State) -> Vec<&'a Waypoin
 
 fn visible_map_panel_waypoints<'a>(game: &Game<'_>, state: &'a State, height: f32) -> (Vec<&'a Waypoint>, usize) {
     let points = map_panel_waypoints(game, state);
-    let count = map_panel_rows(height);
+    let count = map_panel_rows(height, state);
     let total = points.len();
     let start = state.map_panel_scroll.min(total.saturating_sub(count));
     (points.into_iter().skip(start).take(count).collect(), total)
@@ -7264,9 +7962,28 @@ fn settings_press(game:&Game<'_>, state:&mut State, screen:&mod_api::ScreenView<
     state.map_settings_change=Some((row.key.clone(),value));
 }
 
+fn draw_map_tooltip(
+    game: &Game<'_>, batch: &mut HudBatch, rect: [f32; 4], title: &str, detail: Option<&str>,
+) {
+    let title = fit_text(game, title, batch.width - 32.);
+    let detail = detail.map(|line| fit_text(game, line, batch.width - 32.));
+    let width = game.map_text_width(&title)
+        .max(detail.as_ref().map_or(0., |line| game.map_text_width(line))) + 16.;
+    let height = if detail.is_some() { 34. } else { 21. };
+    let x = (rect[0] + (rect[2] - width) * 0.5).floor().clamp(8., (batch.width - width - 8.).max(8.));
+    let y = rect[1] - height - 11.;
+    ui_panel(game, batch, [x, y, width, height]);
+    game.map_text(batch, &title, [x + 8., y + 7.], UI_TEXT, false);
+    if let Some(detail) = detail {
+        game.map_text(batch, &detail, [x + 8., y + 20.], UI_ACCENT, false);
+    }
+}
+
 fn draw_map_tools(game: &Game<'_>, batch: &mut HudBatch, state: &State, mouse: [f32;2]) {
     let cache_attention = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
         .maps.needs_upgrade(&state.world) || state.caches.attention;
+    let relief = game.map_option("world_relief") == Some(1);
+    let claims = show_world_other_claims(game);
     let labels = [
         tr("Waypoints","Метки","Repères","Marcadores","Wegpunkte"),
         tr("Center on me","К игроку","Recentrer","Centrar","Zu mir"),
@@ -7279,63 +7996,82 @@ fn draw_map_tools(game: &Game<'_>, batch: &mut HudBatch, state: &State, mouse: [
         } else {
             tr("Map caches", "Кеши карт", "Caches des cartes", "Cachés de mapas", "Karten-Caches")
         },
-        if show_world_other_claims(game) {
+        if claims {
             tr("Hide other players' claims", "Скрыть чужие приваты", "Masquer les claims des autres joueurs",
                 "Ocultar parcelas ajenas", "Fremde Claims ausblenden")
         } else {
             tr("Show other players' claims", "Показать чужие приваты", "Afficher les claims des autres joueurs",
                 "Mostrar parcelas ajenas", "Fremde Claims anzeigen")
         },
-        tr("Tilt at close zoom · right-drag to rotate", "Наклон при зуме · тяни правой кнопкой, чтобы повернуть",
-            "Inclinaison au zoom · glisser avec le bouton droit", "Inclinación al acercar · gira arrastrando con el botón derecho",
-            "Nahansicht neigen · mit Rechtsziehen drehen"),
+        if relief {
+            tr("Switch to 2D", "Переключить на 2D", "Passer en 2D", "Cambiar a 2D", "Zu 2D wechseln")
+        } else {
+            tr("Switch to 3D", "Переключить на 3D", "Passer en 3D", "Cambiar a 3D", "Zu 3D wechseln")
+        },
     ];
-    let icons: [[u8; 7]; 9] = [
-        [0b0011100, 0b0100010, 0b1001001, 0b1001001, 0b0100010, 0b0010100, 0b0001000],
-        [0b0001000, 0b0011100, 0b0100010, 0b1101011, 0b0100010, 0b0011100, 0b0001000],
-        [0b0100010, 0b0100010, 0b1110111, 0b0100010, 0b0100010, 0b1110010, 0b0100010],
-        [0b0001000, 0b0001000, 0b0101010, 0b0011100, 0b0001000, 0b1000001, 0b1111111],
-        [0b0111110, 0b1000001, 0b1010101, 0b1010101, 0b1000001, 0b0111110, 0b0010100],
-        [0b0011100, 0b0101010, 0b1001001, 0b1111111, 0b1001001, 0b0101010, 0b0011100],
-        [0b1111111, 0b1000001, 0b1111111, 0b1000001, 0b1111111, 0b1000001, 0b1111111],
-        [0b1111111, 0b1001001, 0b1001001, 0b1111111, 0b1001001, 0b1001001, 0b1111111],
-        [0b0001000, 0b0011100, 0b0010100, 0b0110010, 0b0100010, 0b1100001, 0b1111111],
+    let compact_labels = [
+        labels[0], labels[1], labels[2], "PNG", labels[4], labels[5],
+        tr("Caches", "Кеши", "Caches", "Cachés", "Caches"), "", if relief { "3D" } else { "2D" },
     ];
+    for navigation in [true, false] {
+        ui_panel(game, batch, map_dock(batch.width, batch.height, state, navigation));
+    }
+    let tool_mouse = if state.menu.is_none() { mouse } else { [-1., -1.] };
     let mut tooltip = None;
     for (i, rect) in map_tools(batch.width, batch.height, state) {
         let active = i == 0 && state.map_panel == MapPanel::Waypoints
+            || i == 4 && state.tracked_death.is_some()
             || i == 5 && (state.map_panel == MapPanel::ServerWorlds || state.world.starts_with("subworld:"))
             || i == 6 && cache_attention
-            || i == 7 && show_world_other_claims(game)
-            || i == 8 && game.map_option("world_relief") != Some(0);
-        let enabled = i != 4 || latest_death(state).is_some();
-        let hover = inside(mouse, rect);
-        ui_button(game, batch, rect, "", mouse, enabled,
-            if active { ButtonStyle::Current } else { ButtonStyle::Plain });
-        if hover { tooltip = Some(labels[i]); }
+            || i == 7 && claims
+            || i == 8 && relief;
+        let enabled = i != 4 || state.tracked_death.is_some() || latest_death(state).is_some();
+        let hover = inside(tool_mouse, rect);
+        let [x, y, w, h] = rect;
+        let style = if active { ButtonStyle::Current } else { ButtonStyle::Plain };
+        ui_button(game, batch, rect, "", tool_mouse, enabled, style);
         let color = if !enabled { UI_MUTED } else if active || hover { UI_ACCENT } else { UI_TEXT };
-        for (y, bits) in icons[i].into_iter().enumerate() {
-            for x in 0..7 {
-                if bits & (1 << (6-x)) != 0 {
-                    game.native_fill(batch, [rect[0] + 4. + x as f32 * 2., rect[1] + 4. + y as f32 * 2., 2., 2.], color);
-                }
-            }
+        let has_label = w > 27.;
+        let icon_x = if has_label { x + 7. } else { (x + (w - 16.) * 0.5).floor() };
+        map_icon(game, batch, [icon_x, y + (h - 16.) * 0.5], i, color);
+        if has_label {
+            game.map_text(batch, &fit_text(game, compact_labels[i], w - 32.),
+                [x + 28., y + 9.], color, false);
+        }
+        if hover {
+            let detail = match i {
+                4 if !enabled => Some(tr("No death marker in this world", "В этом мире нет метки смерти",
+                    "Aucune mort dans ce monde", "No hay una muerte marcada", "Kein Todespunkt in dieser Welt")),
+                4 if active => Some(tr("Left click: center · Right click: stop tracking",
+                    "ЛКМ — к метке · ПКМ — выключить наведение", "Clic gauche : centrer · Clic droit : arrêter",
+                    "Clic izquierdo: centrar · Derecho: dejar de seguir", "Linksklick: zentrieren · Rechtsklick: Navigation beenden")),
+                4 => Some(tr("Left click: center · Right click: track",
+                    "ЛКМ — к метке · ПКМ — включить наведение", "Clic gauche : centrer · Clic droit : suivre",
+                    "Clic izquierdo: centrar · Derecho: seguir", "Linksklick: zentrieren · Rechtsklick: navigieren")),
+                8 if relief => Some(tr("Right-drag to rotate and tilt", "Удерживайте ПКМ для поворота и наклона",
+                    "Glisser avec le bouton droit pour pivoter", "Arrastra con el botón derecho para girar",
+                    "Mit gedrückter rechter Taste drehen und neigen")),
+                _ => None,
+            };
+            tooltip = Some((rect, labels[i], detail));
         }
     }
-    let panel = map_panel_rect(batch.width,batch.height);
+
+    let panel = map_panel_rect(batch.width,batch.height, state);
     let title = match state.map_panel {
         MapPanel::None => {
-            if let Some(label) = tooltip { draw_tooltip(game, batch, label, mouse); }
+            if let Some((rect, title, detail)) = tooltip { draw_map_tooltip(game, batch, rect, title, detail); }
             return;
         }
         MapPanel::Waypoints => labels[0],
         MapPanel::ServerWorlds => labels[5],
     };
+    let panel_vertices = batch.vertices.len();
     ui_panel(game, batch, panel);
     ui_heading(game, batch, panel, title);
     if state.map_panel == MapPanel::ServerWorlds {
         draw_server_worlds(game, batch, state, panel, mouse);
-        if let Some(label) = tooltip { draw_tooltip(game, batch, label, mouse); }
+        if let Some((rect, title, detail)) = tooltip { draw_map_tooltip(game, batch, rect, title, detail); }
         return;
     }
     let [search, group, all, hidden] = map_panel_fields(panel);
@@ -7356,20 +8092,22 @@ fn draw_map_tools(game: &Game<'_>, batch: &mut HudBatch, state: &State, mouse: [
         ui_button(game,batch,rect,label,mouse,true,
             if active { ButtonStyle::Current } else { ButtonStyle::Plain });
     }
-    let count = map_panel_rows(batch.height);
+    let count = map_panel_rows(batch.height, state);
     let (visible, total) = visible_map_panel_waypoints(game, state, batch.height);
     for (i, waypoint) in visible.iter().enumerate() {
         let row=map_panel_row(panel,i);
-        game.native_fill(batch,row,if inside(mouse,row) {UI_HOVER} else {UI_ROW});
-        game.native_fill(batch,[row[0]+4.,row[1]+5.,8.,8.],waypoint_argb(waypoint.color));
-        let name=fit_text(game,&waypoint.name,row[2]-20.);
+        let hover = inside(mouse, row);
+        panel_shape(game, batch, row, if hover { UI_HOVER } else { UI_ROW },
+            if hover { UI_ACCENT } else { UI_ROW });
+        bevel(game, batch, [row[0]+5.,row[1]+5.,8.,8.], 2., waypoint_argb(waypoint.color));
+        let name=fit_text(game,&waypoint.name,row[2]-22.);
         game.map_text(batch,&name,[row[0]+17.,row[1]+5.],
             if waypoint.options.disabled {UI_MUTED} else {UI_TEXT},false);
         if inside(mouse,row)
             && let Some(frame) = state.frame.as_ref().filter(|f| f.view.large && f.view.dimension == waypoint.dimension)
         {
             let rect = rectangle(batch.width,batch.height);
-            let at = world_screen(&frame.view,rect,[f64::from(waypoint.x)+0.5,f64::from(waypoint.z)+0.5]);
+            let at = waypoint_position(&frame.view, rect, waypoint);
             if inside(at,rect) && !inside(at,panel) {
                 game.native_fill(batch,[at[0]-14.,at[1]-1.,6.,2.],UI_ACCENT);
                 game.native_fill(batch,[at[0]+8.,at[1]-1.,6.,2.],UI_ACCENT);
@@ -7377,15 +8115,20 @@ fn draw_map_tools(game: &Game<'_>, batch: &mut HudBatch, state: &State, mouse: [
         }
     }
     if visible.is_empty() {
-        game.map_text(batch,tr("No matching waypoints","Нет подходящих меток","Aucun repère trouvé",
-            "No hay marcadores coincidentes","Keine passenden Wegpunkte"),
+        let label = tr("No matching waypoints", "Нет подходящих меток", "Aucun repère trouvé",
+            "No hay marcadores coincidentes", "Keine passenden Wegpunkte");
+        game.map_text(batch, &fit_text(game, label, panel[2] - 16.),
             [panel[0]+8.,panel[1]+90.],UI_MUTED,false);
     }
     let row = map_panel_row(panel,count);
     ui_button(game,batch,row,tr("Manage waypoints…","Управление метками…","Gérer les repères…","Gestionar marcadores…","Wegpunkte verwalten…"),mouse,true,ButtonStyle::Primary);
     draw_scroll_indicator(game, batch, [panel[0], panel[1]+83., panel[2], count as f32 * 20.],
         total, count, state.map_panel_scroll);
-    if let Some(label) = tooltip { draw_tooltip(game, batch, label, mouse); }
+    if state.waypoint_panel_offset > 0. {
+        let opacity = (100. - 6. * state.waypoint_panel_offset) as u8;
+        set_opacity(batch, panel_vertices, opacity);
+    }
+    if let Some((rect, title, detail)) = tooltip { draw_map_tooltip(game, batch, rect, title, detail); }
 }
 
 fn server_world_rows(names: &BTreeSet<String>, skip: usize, take: usize) -> impl Iterator<Item = Option<&str>> {
@@ -7401,14 +8144,14 @@ fn draw_server_worlds(game: &Game<'_>, batch: &mut HudBatch, state: &State, pane
     game.map_text(batch, &fit_text(game, name, name_field[2] - 10.), [name_field[0] + 5., name_field[1] + 5.], UI_TEXT, false);
     ui_button(game, batch, create, tr("Create", "Создать", "Créer", "Crear", "Anlegen"), mouse, !state.server_world_name.trim().is_empty(), ButtonStyle::Primary);
     let default_label = tr("Default", "По умолчанию", "Par défaut", "Predeterminado", "Standard");
-    for (i, name) in server_world_rows(&names, state.map_panel_scroll, map_panel_rows(batch.height)).enumerate() {
+    for (i, name) in server_world_rows(&names, state.map_panel_scroll, map_panel_rows(batch.height, state)).enumerate() {
         let row = map_panel_row(panel, i);
         let active = name == active.as_deref();
         let text = fit_text(game, name.unwrap_or(default_label), row[2] - 14.);
         ui_button(game, batch, row, &text, mouse, true,
             if active { ButtonStyle::Current } else { ButtonStyle::Plain });
     }
-    let count = map_panel_rows(batch.height);
+    let count = map_panel_rows(batch.height, state);
     draw_scroll_indicator(game, batch, [panel[0], panel[1]+83., panel[2], count as f32 * 20.],
         names.len() + 1, count, state.map_panel_scroll);
 }
@@ -7438,12 +8181,20 @@ fn map_tools_press(game: &Game<'_>, state: &mut State, screen: &mod_api::ScreenV
     let mouse = screen.mouse;
     if let Some((i, _)) = map_tools(w, h, state).find(|(_, rect)| inside(mouse,*rect)) {
         state.dragging = false;
-        if button != 0 { return true; }
+        if button != 0 {
+            if button == 1 && i == 4 {
+                if let Some(key) = state.tracked_death.or_else(|| latest_death(state).map(Waypoint::key)) {
+                    toggle_death_tracking(state, key);
+                }
+            }
+            return true;
+        }
         state.server_world_focus = false;
         runtime::set_text_input(false);
         match i {
             0 => {
                 state.map_panel.toggle(MapPanel::Waypoints);
+                state.waypoint_panel_opened = (state.map_panel == MapPanel::Waypoints).then(Instant::now);
                 state.map_panel_scroll = 0;
                 state.waypoint_search_focus = false;
                 runtime::set_text_input(false);
@@ -7456,7 +8207,7 @@ fn map_tools_press(game: &Game<'_>, state: &mut State, screen: &mod_api::ScreenV
                 }
             }
             2 => open_settings(state,Some(Mode::Map),1),
-            3 => export_map_png(game,state,state.selected),
+            3 => export_map_png(game, state, state.selected, None),
             4 => {
                 if let Some(key) = latest_death(state).map(Waypoint::key)
                     && let Some(dimension) = focus_waypoint(state, key)
@@ -7472,16 +8223,17 @@ fn map_tools_press(game: &Game<'_>, state: &mut State, screen: &mod_api::ScreenV
             6 => show_cache_manager(game, state),
             7 => state.map_settings_change = Some(("world_other_claims".to_owned(), (!show_world_other_claims(game)).to_string())),
             8 => {
-                state.map_settings_change = Some(("world_relief".to_owned(), (game.map_option("world_relief") == Some(0)).to_string()));
-                state.orbit_angle = 0.;
-                state.orbit_pitch = 38_f64.to_radians();
+                let enable = game.map_option("world_relief") != Some(1);
+                state.map_settings_change = Some(("world_relief".to_owned(), enable.to_string()));
+                state.orbit_fit = enable;
+                state.orbit_drag = None;
             }
             _ => {}
         }
         return true;
     }
     if state.map_panel == MapPanel::None { return false; }
-    let panel = map_panel_rect(w,h);
+    let panel = map_panel_rect(w,h, state);
     if state.map_panel == MapPanel::ServerWorlds {
         let [name_field, create, _, _] = map_panel_fields(panel);
         state.server_world_focus = button == 0 && inside(mouse, name_field);
@@ -7493,7 +8245,7 @@ fn map_tools_press(game: &Game<'_>, state: &mut State, screen: &mod_api::ScreenV
                 create_map_server_world(game, state);
             } else {
                 let (names, _) = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).server_worlds(&state.base_world);
-                for (i, name) in server_world_rows(&names, state.map_panel_scroll, map_panel_rows(h)).enumerate() {
+                for (i, name) in server_world_rows(&names, state.map_panel_scroll, map_panel_rows(h, state)).enumerate() {
                     if inside(mouse, map_panel_row(panel, i)) {
                         select_map_server_world(game, state, name);
                         break;
@@ -7532,7 +8284,7 @@ fn map_tools_press(game: &Game<'_>, state: &mut State, screen: &mod_api::ScreenV
         let enabled = !show_hidden_on_map(game, true);
         state.map_settings_change = Some(("world_show_disabled_waypoints".to_owned(), enabled.to_string()));
         state.map_panel_scroll = 0;
-    } else if inside(mouse, map_panel_row(panel, map_panel_rows(h))) {
+    } else if inside(mouse, map_panel_row(panel, map_panel_rows(h, state))) {
         state.map_panel = MapPanel::None;
         state.mode = Mode::Waypoints;
         state.waypoints_back_to_map = true;
@@ -7548,27 +8300,45 @@ fn map_tools_press(game: &Game<'_>, state: &mut State, screen: &mod_api::ScreenV
     true
 }
 
-fn map_footer(width: f32, height: f32, panel_open: bool) -> [f32; 4] {
-    if width < 544. && panel_open {
-        let panel = map_panel_rect(width, height);
-        return [8., height - 70., (panel[0] - 12.).max(1.), 34.];
+fn map_footer(width: f32, height: f32, state: &State) -> [f32; 4] {
+    let [left, _, left_width, _] = map_dock(width, height, state, true);
+    let start = left + left_width + 9.;
+    let end = map_dock(width, height, state, false)[0] - 9.;
+    if end - start < 350. {
+        let right = if state.map_panel == MapPanel::None { width }
+            else { map_panel_rect(width, height, state)[0] };
+        return [8., height - 85., (right - 16.).clamp(1., 532.), 34.];
     }
-    let mut w = (width - if width < 544. { 16. } else { 280. }).clamp(1., 500.);
-    let offset = if width < 544. { 70. } else { 42. };
-    let mut x = ((width - w) * 0.5).floor();
-    if panel_open {
-        let panel_left = map_panel_rect(width, height)[0] - 4.;
-        w = w.min((panel_left - 138.).max(1.));
-        x = x.min(panel_left - w);
-    }
-    [x, (height - offset).max(0.), w, 34.]
+    let w = (end - start).min(532.);
+    [((start + end - w) * 0.5).floor(), height - 43., w, 34.]
 }
-fn world_zoom_buttons(width:f32) -> [[f32;4];2] {
-    [[width - 30., 34., 22., 22.], [width - 30., 8., 22., 22.]]
+
+#[cfg(test)]
+#[test]
+fn map_docks_leave_room_for_the_footer() {
+    for base_world in ["save:local", "server:example"] {
+        let mut state = State { base_world: base_world.into(), ..State::default() };
+        for width in [320., 400., 640., 959., 960., 1280., 2560.] {
+            for panel in [MapPanel::None, MapPanel::Waypoints, MapPanel::ServerWorlds] {
+                state.map_panel = panel;
+                let height = 480.;
+                let navigation = map_dock(width, height, &state, true);
+                let tools = map_dock(width, height, &state, false);
+                let footer = map_footer(width, height, &state);
+                assert!(navigation[0] + navigation[2] <= tools[0]);
+                assert!(footer[1] + footer[3] <= tools[1]
+                    || (footer[0] >= navigation[0] + navigation[2] && footer[0] + footer[2] <= tools[0]));
+            }
+        }
+    }
+}
+
+fn world_zoom_buttons(width: f32) -> [[f32; 4]; 2] {
+    [[width - 40., 42., 27., 26.], [width - 40., 13., 27., 26.]]
 }
 
 fn map_zoom(game:&Game<'_>,state:&mut State,step:f64,offset:[f64;2]) {
-    let min=if game.map_option("world_unlimited_zoom_in")==Some(1) {0.025}else{0.1};
+    let min=if game.map_option("world_unlimited_zoom_in")==Some(1) {0.0125}else{0.025};
     let max=if game.map_option("world_unlimited_zoom_out")==Some(1) {512.}else{64.};
     let offset = state.frame.as_ref().filter(|frame| frame.view.large)
         .map_or(offset, |frame| frame.view.ground_delta(offset));
@@ -7577,12 +8347,76 @@ fn map_zoom(game:&Game<'_>,state:&mut State,step:f64,offset:[f64;2]) {
 }
 
 fn over_map_controls(game:&Game<'_>,state:&State,mouse: [f32; 2], width: f32, height: f32) -> bool {
-    map_tools(width, height, state).any(|(_, rect)| inside(mouse, rect))
-        || state.map_panel != MapPanel::None && inside(mouse, map_panel_rect(width, height))
-        || inside(mouse, map_footer(width, height, state.map_panel != MapPanel::None))
-        || (0..4).any(|i| inside(mouse, tab(width, i)))
-        || game.map_option("world_zoom_buttons")==Some(1) && world_zoom_buttons(width).into_iter().any(|rect| inside(mouse,rect))
+    [true, false].into_iter().any(|utility| inside(mouse, map_dock(width, height, state, utility)))
+        || state.map_panel != MapPanel::None && inside(mouse, map_panel_rect(width, height, state))
+        || inside(mouse, map_footer(width, height, state))
+        || inside(mouse, map_tabs(width))
+        || game.map_option("world_zoom_buttons") == Some(1) && inside(mouse, [width - 45., 8., 37., 65.])
 }
+fn map_area_bounds(start: [i32; 2], end: [i32; 2]) -> ([i32; 2], [i32; 2]) {
+    ([0, 1].map(|axis| start[axis].min(end[axis])),
+     [0, 1].map(|axis| start[axis].max(end[axis])))
+}
+
+fn draw_export_area(game: &Game<'_>, batch: &mut HudBatch, state: &State, rect: [f32; 4], mouse: [f32; 2]) {
+    let Some((dimension, layer, start)) = state.export_corner else { return };
+    let Some(frame) = state.frame.as_ref().filter(|frame| {
+        frame.view.large && frame.view.session == state.session && frame.view.dimension == dimension
+            && frame.view.layer == layer
+    }) else { return };
+    let end = hovered_block(game, state, &frame.view, rect, mouse).unwrap_or(start);
+    let ([x0, z0], [x1, z1]) = map_area_bounds(start, end);
+    let (x0, z0, x1, z1) = (f64::from(x0), f64::from(z0), f64::from(x1) + 1., f64::from(z1) + 1.);
+    draw_world_box(game, batch, state, &frame.view, rect, [x0, z0, x1, z1], UI_ACCENT);
+}
+
+fn draw_exploration_overlay(game: &Game<'_>, batch: &mut HudBatch, view: &View, rect: [f32; 4]) {
+    if game.map_option("world_exploration_overlay") != Some(1) || view.relief.is_some() { return; }
+    let coverage = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).maps.coverage();
+    if coverage.session != view.session { return; }
+    let [x, y, w, h] = rect;
+    // Sample a bounded grid for the overview, including terrain represented by distant tiles.
+    let step = 16_f32.max(w.max(h) / 70.);
+    for row in 0..(h / step).ceil() as usize {
+        for col in 0..(w / step).ceil() as usize {
+            let (left, top) = (col as f32 * step, row as f32 * step);
+            let (width, height) = (step.min(w - left), step.min(h - top));
+            let at = view.block_at(
+                f64::from((left + width / 2.) / w) * view.width as f64,
+                f64::from((top + height / 2.) / h) * view.height as f64,
+            );
+            if coverage.detailed_height(view.dimension, view.layer, at).is_none()
+                && coverage.lod_at(view.dimension, view.layer, at).is_none()
+            {
+                game.native_fill(batch, [x + left, y + top, width, height], 0x526d401e);
+            }
+        }
+    }
+}
+
+fn draw_waypoint_pulse(game: &Game<'_>, batch: &mut HudBatch, state: &State, rect: [f32; 4]) {
+    let Some((spot, started)) = state.waypoint_pulse else { return };
+    let progress = started.elapsed().as_secs_f32() / 0.42;
+    if progress >= 1. || game.map_option("world_reduce_motion") == Some(1) {
+        return;
+    }
+    let Some(frame) = state.frame.as_ref().filter(|frame| {
+        frame.view.large && frame.view.session == state.session && frame.view.dimension == spot.dimension
+    }) else { return };
+    let Some(waypoint) = state.waypoints.iter().find(|waypoint| waypoint.key() == spot.key) else { return };
+    let [x, y] = waypoint_position(&frame.view, rect, waypoint);
+    let radius = 9. + 14. * progress;
+    let color = (((1. - progress) * 220.) as u32) << 24 | (UI_ACCENT & 0x00ff_ffff);
+    let mut previous = [x + radius, y];
+    for i in 1..=24 {
+        let angle = std::f32::consts::TAU * i as f32 / 24.;
+        let (sin, cos) = angle.sin_cos();
+        let next = [x + radius * cos, y + radius * sin];
+        draw_line(game, batch, previous, next, rect, color);
+        previous = next;
+    }
+}
+
 fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     let mouse = if state.mode == Mode::Map && !state.orbit_drag.is_some_and(|(_, moved)| moved) {
         game.cursor()
@@ -7590,7 +8424,10 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     let rect = rectangle(batch.width, batch.height);
     let first_vertex=batch.vertices.len();
     draw(game,batch,state,rect,true,Some(mouse));
-    if game.map_option("map_open_animation")==Some(1)
+    draw_export_area(game, batch, state, rect, mouse);
+    draw_waypoint_pulse(game, batch, state, rect);
+    if game.map_option("world_reduce_motion") != Some(1)
+        && game.map_option("map_open_animation")==Some(1)
         && let Some(since)=state.map_opened {
         let percent=(since.elapsed().as_millis()*100/180).min(100) as u8;
         set_opacity(batch,first_vertex,percent);
@@ -7618,9 +8455,11 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         && let Some(frame) = state.frame.as_ref().filter(|f| {
             f.view.dimension == state.selected && f.view.large && f.view.session == state.session
         })
-        && let Some(block) = hovered_block(&frame.view, rect, mouse)
+        && let Some(block) = hovered_block(game, state, &frame.view, rect, mouse)
     {
-        let column = if state.dimension == frame.view.dimension {
+        let column = if let Some([_, height, _]) = world_camera_hit(game, state, &frame.view, rect, mouse) {
+            Some(ColumnInfo { height, fluid: None })
+        } else if state.dimension == frame.view.dimension {
             hovered_column(game, frame.view.layer, block)
         } else {
             match frame.view.layer {
@@ -7716,6 +8555,7 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         }
     }
     let settings = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).settings();
+    ui_panel(game, batch, map_tabs(batch.width));
     for (i, dimension) in Dimension::ALL.into_iter().enumerate() {
         let tab = tab(batch.width, i);
         let active = dimension == settings.world_dimension;
@@ -7723,17 +8563,19 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             if active { ButtonStyle::Current } else { ButtonStyle::Plain });
         let name = dimension.label();
         let label = fit_text(game, name, tab[2] - 28.);
-        let compact = tab[2] < 59.;
+        let compact = tab[2] < 74.;
         let icon_x = tab[0] + if compact { ((tab[2]-16.)/2.).floor() } else { 5. };
-        dimension_icon(game, batch, dimension, [icon_x, tab[1]+4.]);
+        dimension_icon(game, batch, dimension, [icon_x, tab[1] + 5.]);
         if !compact {
-            game.map_text(batch,&label,[tab[0]+25.,tab[1]+8.],if active {UI_ACCENT} else {UI_TEXT},false);
+            game.map_text(batch,&label,[tab[0]+25.,tab[1]+9.],if active {UI_ACCENT} else {UI_TEXT},false);
         }
         if (compact || label != name) && inside(mouse, tab) { tooltip = Some(name.to_owned()); }
     }
-    let footer = map_footer(batch.width, batch.height, state.map_panel != MapPanel::None);
+    let footer = map_footer(batch.width, batch.height, state);
     ui_panel(game, batch, footer);
-    game.native_fill(batch,[footer[0]+4.,footer[1]+16.,footer[2]-8.,1.],UI_EDGE);
+    if game.map_option("map_show_coordinates") != Some(0) {
+        game.native_fill(batch, [footer[0] + 7., footer[1] + 16., footer[2] - 14., 1.], UI_EDGE);
+    }
     if game.map_option("map_show_coordinates")!=Some(0) {
         let coordinates=fit_text(game,&format!("{coordinates}   {nether}"),footer[2]-12.);
         game.map_text(batch,&coordinates,[footer[0]+6.,footer[1]+5.],UI_TEXT,false);
@@ -7744,9 +8586,14 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         || tr("Biome: —", "биом: —", "Biome : —", "Bioma: —", "Biom: —").to_owned(),
         localized_biome,
     )} else {String::new()};
-    if game.map_option("world_zoom_readout")==Some(1) {
+    let mut status_right = footer[0] + footer[2] - 6.;
+    if game.map_option("world_zoom_readout") == Some(1) {
         let zoom = format!("{:.2}×", 1. / state.camera.zoom);
-        game.map_text(batch, &zoom, [footer[0] + footer[2] - game.map_text_width(&zoom) - 6., footer[1] + 21.], UI_ACCENT, true);
+        let w = game.map_text_width(&zoom) + 12.;
+        status_right -= w;
+        panel_shape(game, batch, [status_right, footer[1] + 19., w, 12.], UI_INPUT, UI_EDGE);
+        game.map_text(batch, &zoom, [status_right + 6., footer[1] + 21.], UI_ACCENT, false);
+        status_right -= 5.;
     }
     if game.map_option("world_cave_ceiling")==Some(1)
         && let Some(Layer::Below(y))=state.frame.as_ref().map(|frame|frame.view.layer) {
@@ -7757,7 +8604,39 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             label.push_str(&format!("Y ≤ {y}"));
         }
     }
-    if lod_warning {
+    let live = state.frame.as_ref().is_some_and(|frame| {
+        frame.view.relief.as_ref().is_some_and(|relief| relief.camera.is_some())
+    });
+    if live {
+        let saved = state.frame.as_ref().is_some_and(|frame| {
+            let [x,z] = frame.view.center.map(|v| (v.floor() as i32).div_euclid(16));
+            !game.world.chunks.contains_key(&(x,z))
+        });
+        let status = if saved {
+            tr("Saved 3D", "3D из кеша", "3D enregistrée", "3D guardado", "Gespeichertes 3D")
+        } else {
+            tr("Live 3D", "Точная 3D", "3D en direct", "3D en directo", "Live-3D")
+        };
+        let w = game.map_text_width(status) + 17.;
+        status_right -= w;
+        panel_shape(game, batch, [status_right, footer[1] + 19., w, 12.], 0xff1c3129, 0xff426553);
+        game.native_fill(batch, [status_right + 5., footer[1] + 23., 3., 3.], UI_LIVE);
+        game.map_text(batch, status, [status_right + 11., footer[1] + 21.], UI_LIVE, false);
+        status_right -= 5.;
+    } else if game.map_option("world_relief") == Some(1) {
+        let status = if state.selected != Dimension::from_id(game.dim.id()) {
+            tr("3D needs the current dimension", "Для 3D нужно текущее измерение",
+                "La 3D exige la dimension actuelle", "El 3D requiere la dimensión actual", "3D braucht die aktuelle Dimension")
+        } else if state.frame.as_ref().is_some_and(|frame| frame.view.layer != Layer::Surface) {
+            tr("3D needs the surface layer", "Для 3D нужен слой поверхности",
+                "La 3D exige la surface", "El 3D requiere la superficie", "3D braucht die Oberfläche")
+        } else {
+            tr("2D · zoom in or move to a saved chunk", "2D · приблизьте карту или перейдите к сохранённому чанку",
+                "2D · zoomez ou rejoignez un chunk enregistré", "2D · acerca o ve a un chunk guardado",
+                "2D · heranzoomen oder gespeicherten Chunk wählen")
+        };
+        label = status.to_owned();
+    } else if lod_warning {
         label.push_str(tr(
             " | LOD — approximate",
             " | LOD — приблизительно",
@@ -7766,22 +8645,32 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             " | LOD — ungefähr",
         ));
     }
-    game.map_text(
-        batch,
-        &fit_text(game, &label, footer[2] - if game.map_option("world_zoom_readout")==Some(1) { 82. } else { 32. }),
-        [footer[0] + 26.0, footer[1] + 21.0],
-        if lod_warning { UI_WARNING } else { UI_MUTED },
-        false,
-    );
+    let status_left = footer[0] + if show_biome { 26. } else { 7. };
+    if status_right - status_left > 12. {
+        game.map_text(batch, &fit_text(game, &label, status_right - status_left),
+            [status_left, footer[1] + 21.], if lod_warning { UI_WARNING } else { UI_MUTED }, false);
+    }
     if let Some(tooltip) = tooltip
         && state.info.is_none()
     {
         draw_tooltip(game, batch, &tooltip, mouse);
     }
     if game.map_option("world_zoom_buttons")==Some(1) && state.menu.is_none() && state.info.is_none() {
-        for (rect,label) in world_zoom_buttons(batch.width).into_iter().zip(["−","+"]) {
-            button(game,batch,rect,label,mouse,true);
+        ui_panel(game, batch, [batch.width - 45., 8., 37., 65.]);
+        let mut zoom_tooltip = None;
+        for (id, rect) in (9..).zip(world_zoom_buttons(batch.width)) {
+            ui_button(game, batch, rect, "", mouse, true, ButtonStyle::Plain);
+            let hover = inside(mouse, rect);
+            map_icon(game, batch, [rect[0] + 5., rect[1] + 5.], id, if hover { UI_ACCENT } else { UI_TEXT });
+            if hover {
+                zoom_tooltip = Some(if id == 9 {
+                    tr("Zoom out", "Отдалить", "Dézoomer", "Alejar", "Verkleinern")
+                } else {
+                    tr("Zoom in", "Приблизить", "Agrandir", "Acercar", "Vergrößern")
+                });
+            }
         }
+        if let Some(label) = zoom_tooltip { draw_tooltip(game, batch, label, mouse); }
     }
     if state.info.is_none() {
         draw_map_tools(game,batch,state,mouse);
@@ -7791,6 +8680,57 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     if let Some(info) = state.info {
         draw_information(game, batch, state, info);
     }
+    if let Some(import) = &state.import_preview {
+        draw_import_preview(game, batch, import, state.info_scroll, state.confirm_settings_import);
+    }
+}
+
+fn import_preview_buttons(rect: [f32; 4]) -> [[f32; 4]; 2] {
+    let [x, y, w, h] = rect;
+    [[x + 10., y + h - 25., 85., 18.], [x + w - 95., y + h - 25., 85., 18.]]
+}
+
+fn import_preview_rows(import: &::trailgrid_maps::xaero_settings::Import) -> usize {
+    import.settings.len() + import.commands.len() + import.unsupported.len()
+}
+
+fn draw_import_preview(
+    game: &Game<'_>, batch: &mut HudBatch, import: &::trailgrid_maps::xaero_settings::Import,
+    scroll: usize, applying: bool,
+) {
+    game.native_fill(batch, [0., 0., batch.width, batch.height], UI_SCRIM);
+    let rect = information_rect(batch.width, batch.height);
+    let [x, y, w, h] = rect;
+    ui_panel(game, batch, rect);
+    ui_heading(game, batch, rect, tr("Review Xaero import", "Предпросмотр импорта Xaero",
+        "Aperçu de l’import Xaero", "Vista previa de Xaero", "Xaero-Import prüfen"));
+    let profile = import.profile.as_deref().unwrap_or(tr("Default", "По умолчанию", "Par défaut", "Predeterminado", "Standard"));
+    game.map_text(batch, &fit_text(game, profile, w - 20.), [x + 10., y + 25.], UI_ACCENT, false);
+    let count = import_preview_rows(import);
+    let visible = ((h - 67.) / 12.).max(1.) as usize;
+    let start = scroll.min(count.saturating_sub(visible));
+    let rows = import.settings.iter().map(|(&key, value)| (key, Some(value)))
+        .chain(import.commands.keys().map(|&key| (key, None)))
+        .chain(import.unsupported.iter().map(|key| (key.as_str(), None)));
+    for (index, (key, value)) in rows.skip(start).take(visible).enumerate() {
+        let skipped = start + index >= import.settings.len() + import.commands.len();
+        let name = game.translate(&format!("mwwr.setting.{key}")).unwrap_or_else(|| key.to_owned());
+        let text = if skipped {
+            localized_format!("Skipped: {}", "Пропуск: {}", "Ignoré : {}", "Omitido: {}", "Übersprungen: {}", name)
+        } else if let Some(value) = value {
+            format!("{name} = {value}")
+        } else {
+            name
+        };
+        game.map_text(batch, &fit_text(game, &text, w - 22.), [x + 10., y + 40. + index as f32 * 12.],
+            if skipped { UI_WARNING } else { UI_TEXT }, false);
+    }
+    draw_scroll_indicator(game, batch, [x, y + 40., w, h - 67.], count, visible, start);
+    let [cancel, apply] = import_preview_buttons(rect);
+    ui_button(game, batch, cancel, tr("Cancel", "Отмена", "Annuler", "Cancelar", "Abbrechen"),
+        game.cursor(), !applying, ButtonStyle::Plain);
+    ui_button(game, batch, apply, tr("Apply", "Применить", "Appliquer", "Aplicar", "Übernehmen"),
+        game.cursor(), !applying, ButtonStyle::Primary);
 }
 
 fn cache_rows(height: f32) -> usize {
@@ -8341,6 +9281,22 @@ fn map_covers_world(state: &State) -> bool {
                 .is_some_and(|form| form.background == Mode::Map))
 }
 
+pub(super) fn map_orbit_camera(game: &Game<'_>) -> Option<maps::WorldCamera> {
+    if !game.map_on(runtime::MOD_ID) || game.mod_screen() != Some(runtime::MOD_ID)
+        || game.studio.flying() || game.screenshot_sequence.is_some()
+    {
+        return None;
+    }
+    let state = state();
+    let frame = state.frame.as_ref()?;
+    if !map_covers_world(&state) || !frame.view.large || frame.view.session != state.session
+        || frame.view.dimension != state.selected || frame.view.dimension != Dimension::from_id(game.dim.id())
+    {
+        return None;
+    }
+    frame.view.relief.as_ref()?.camera
+}
+
 pub(super) fn transparent_waypoints(game: &Game<'_>) -> bool {
     if !game.map_on(runtime::MOD_ID) || game.mod_screen() != Some(runtime::MOD_ID) {
         return false;
@@ -8405,6 +9361,18 @@ pub(super) fn press(
         return;
     }
     let mut state = state();
+    if state.mode == Mode::Map && state.import_preview.is_some() {
+        *canceled = true;
+        if button == 0 && !state.confirm_settings_import {
+            let [cancel, apply] = import_preview_buttons(information_rect(screen.rect[2], screen.rect[3]));
+            if inside(screen.mouse, cancel) {
+                state.import_preview = None;
+            } else if inside(screen.mouse, apply) {
+                state.confirm_settings_import = true;
+            }
+        }
+        return;
+    }
     if state.info.is_some() {
         if button == 0 {
             let rect = information_rect(screen.rect[2], screen.rect[3]);
@@ -8437,6 +9405,22 @@ fn map_press(
     button: i32,
     canceled: &mut bool,
 ) {
+    if let Some((dimension, layer, start)) = state.export_corner {
+        *canceled = true;
+        if button == 1 {
+            state.export_corner = None;
+        } else if button == 0 && !over_map_controls(game, state, screen.mouse, screen.rect[2], screen.rect[3])
+            && let Some(frame) = state.frame.as_ref().filter(|frame| {
+                frame.view.large && frame.view.session == state.session && frame.view.dimension == dimension
+                    && frame.view.layer == layer
+            })
+            && let Some(end) = hovered_block(game, state, &frame.view, rectangle(screen.rect[2], screen.rect[3]), screen.mouse)
+        {
+            state.export_corner = None;
+            export_map_png(game, state, dimension, Some(map_area_bounds(start, end)));
+        }
+        return;
+    }
     if state.menu.is_none() && button==0 && game.map_option("world_zoom_buttons")==Some(1) {
         for (rect,step) in world_zoom_buttons(screen.rect[2]).into_iter().zip([-1.,1.]) {
             if inside(screen.mouse,rect) {
@@ -8486,10 +9470,7 @@ fn map_press(
         };
         let subtitle = menu_subtitle(game,state,menu,&player);
         let target = portal_target(state, menu, player.y.floor() as i32);
-        let show_3d = menu
-            .waypoint
-            .map_or(true, |spot| waypoint_show_3d(state, spot));
-        let items = menu_items(game, menu, target, show_3d);
+        let items = menu_items(game, state, menu, target);
         let (rect, rows) = menu_layout(
             game,
             [screen.rect[2], screen.rect[3]],
@@ -8519,7 +9500,7 @@ fn map_press(
                 && frame.view.session == state.session
         })
         .and_then(|frame| {
-            hovered_block(&frame.view, rectangle(width, screen.rect[3]), screen.mouse)
+            hovered_block(game, state, &frame.view, rectangle(width, screen.rect[3]), screen.mouse)
         })
         .is_some_and(|block| portal_near(state, state.selected, block).is_some());
     if portal_click {
@@ -8554,9 +9535,11 @@ fn menu_target_at(
             && frame.view.large
             && frame.view.session == state.session
     })?;
-    let block = hovered_block(&frame.view, rect, at)?;
+    let block = hovered_block(game, state, &frame.view, rect, at)?;
     let portal = portal_near(state, state.selected, block);
-    let column = if state.dimension == frame.view.dimension {
+    let column = if let Some([_, height, _]) = world_camera_hit(game, state, &frame.view, rect, at) {
+        Some(ColumnInfo { height, fluid: None })
+    } else if state.dimension == frame.view.dimension {
         hovered_column(game, frame.view.layer, block)
     } else {
         match frame.view.layer {
@@ -9186,6 +10169,14 @@ pub(super) fn scroll(
         return;
     }
     let mut state = state();
+    if state.mode == Mode::Map && let Some(import) = &state.import_preview {
+        let h = information_rect(screen.rect[2], screen.rect[3])[3];
+        let visible = ((h - 67.) / 12.).max(1.) as usize;
+        let max = import_preview_rows(import).saturating_sub(visible);
+        state.info_scroll = (state.info_scroll as i64 - scroll[1] as i64).clamp(0, max as i64) as usize;
+        *canceled = true;
+        return;
+    }
     if state.mode == Mode::Settings {
         state.settings_slider = None;
         if let Some(editor) = &mut state.radar_editor {
@@ -9240,14 +10231,14 @@ pub(super) fn scroll(
         return;
     }
     if state.map_panel != MapPanel::None
-        && inside(screen.mouse,map_panel_rect(screen.rect[2],screen.rect[3])) {
+        && inside(screen.mouse,map_panel_rect(screen.rect[2], screen.rect[3], &state)) {
         let count = if state.map_panel == MapPanel::ServerWorlds {
             let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
             1 + controller.server_worlds(&state.base_world).0.len()
         } else {
             map_panel_waypoints(game, &state).len()
         };
-        let max = count.saturating_sub(map_panel_rows(screen.rect[3]));
+        let max = count.saturating_sub(map_panel_rows(screen.rect[3], &state));
         state.map_panel_scroll = (state.map_panel_scroll as i64 - scroll[1] as i64).clamp(0,max as i64) as usize;
         *canceled = true;
         return;
@@ -9273,6 +10264,20 @@ pub(super) fn screen_key(game: &Game<'_>, key: &str, modifiers: u32, canceled: &
         return;
     }
     let mut state = state();
+    if state.mode == Mode::Map && state.import_preview.is_some() {
+        match key {
+            "key.keyboard.escape" if !state.confirm_settings_import => state.import_preview = None,
+            "key.keyboard.enter" | "key.keyboard.keypad.enter" => state.confirm_settings_import = true,
+            _ => {}
+        }
+        *canceled = true;
+        return;
+    }
+    if state.mode == Mode::Map && state.export_corner.is_some() && key == "key.keyboard.escape" {
+        state.export_corner = None;
+        *canceled = true;
+        return;
+    }
     if state.mode == Mode::Map && state.map_panel == MapPanel::ServerWorlds && state.server_world_focus {
         match key {
             "key.keyboard.escape" => {
@@ -9403,6 +10408,9 @@ pub(super) fn screen_key(game: &Game<'_>, key: &str, modifiers: u32, canceled: &
         && (state.mode == Mode::Waypoints || state.mode == Mode::Map && state.map_panel != MapPanel::ServerWorlds)
     {
         if state.mode == Mode::Map {
+            if state.map_panel != MapPanel::Waypoints {
+                state.waypoint_panel_opened = Some(Instant::now());
+            }
             state.map_panel = MapPanel::Waypoints;
             state.menu = None;
             state.dragging = false;

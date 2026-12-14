@@ -2,7 +2,7 @@
 
 Kadir's Map is a client-side Horizon mod with a configurable minimap, a world map that remembers explored terrain, a searchable waypoint list, and entity radar. Map data stays in your local Horizon profile, with separate caches for each world and server.
 
-The map, minimap, waypoint list, settings, radar editor and cache manager share the same interface. Active controls have a turquoise outline. A filled turquoise button marks the main action, and destructive confirmations are amber.
+The map, minimap, waypoint list, settings, radar editor and cache manager share the same interface. Active controls have a gold outline. A filled gold button marks the main action, and destructive confirmations are coral.
 
 | Default key | Action |
 | --- | --- |
@@ -28,13 +28,15 @@ When you create or edit a waypoint, the name is selected so you can replace it b
 
 Open the **Waypoints** panel with the button in the bottom-right corner of the world map. Click a marker to center the map, or right-click it for editing and sharing. The panel has controls for the active group, all groups, and disabled markers. The search text is shared with the waypoint list. Use **Ctrl+F** or **Command+F** to focus search. Use **M** and **N** to switch between map and list.
 
-At 4× zoom and above, the world map samples each loaded surface block's top texture at 4 × 4 pixels. Existing cache data supplies the flat map colors for terrain outside the client’s loaded chunks. At close zoom, the surface map tilts using cached heights. Drag with the right mouse button to rotate or change the angle. Left-drag still pans, and a short right click opens the map menu. The mountain button turns tilt off or back on. Both features also have switches in **Y → World map**.
+Click the cube to open Horizon's 3D world renderer. Right-drag to orbit, left-drag to pan, or right-click to open the map menu. The pointer follows the blocks it hits, and chunk and claim boundaries follow terrain height. The 3D view renders the surface of the current dimension with live chunks or full chunks from a save, the mod's geometry archive, or Bobby. It selects a close zoom when entering 3D or jumping to a distant waypoint. Zooming out returns to the 2D overview. Under **Y → World map → 3D world rendering**, you can also toggle the mode.
+
+The terrain worker loads saved heights around the camera and ahead of a pan. The map keeps wider terrain coverage visible as the close-up tiles and their textures arrive. It keeps texture data for nearby chunks during short pans so turning the map can reuse it.
 
 The world map remembers whether to show disabled markers. When using a manual cave layer, its height can be set separately from the minimap under **Y → World map**.
 
 Under **Y → World map**, choose a maximum PNG size, export a separate 512 × 512 image for each explored region, apply a night tint to surface maps, or include the current claim overlay. **M → Export PNG** saves the explored terrain of the selected layer to the mod's `cache/exports` directory. Region filenames contain their X and Z coordinates. Single-image exports are bounded to 4096 pixels per side. The night tint darkens the saved surface colors.
 
-Open the world map with **M**, right-click, and choose **Build map from world save** to fill gaps in the surface map from saved regions in the Overworld, Nether, and End. The scan runs in the background and preserves existing map pixels and waypoints. It reads the active single-player save. For a multiplayer map, place a copy of the entire server save, including `level.dat`, in `world-import` inside the mod data directory, then run the scan from that server's map. Use a save that matches the selected map. The scan leaves the source files untouched and uses chunks already generated in the save.
+Open the world map with **M**, right-click, and choose **Build map from world save** to fill gaps in the surface map from saved regions in the Overworld, Nether, and End. The scan runs in the background and preserves existing map pixels and waypoints. It reads the active single-player save. For a multiplayer map, place a copy of the entire server save, including `level.dat`, in `world-import` inside the mod data directory, then run the scan from that server's map. Use a save that matches the selected map. The scan leaves the source files intact and uses chunks already generated in the save. A multiplayer save import also keeps full geometry for 3D. The mod archives received server chunks during play in the profile's `geometry/` directory. Older areas represented only by the `.mwwr` map need a matching save, a Bobby cache, or another visit for full 3D.
 
 On multiplayer servers, the map follows the level ID and hashed seed sent at login and respawn. The first visit after updating binds to your existing selection. Normal visits to the Overworld, Nether and End keep those layers together. If the server reuses a level ID with a different seed hash, or introduces a distinct custom level ID, a separate map is available with its own terrain, waypoints, groups and death history.
 
@@ -42,19 +44,23 @@ In **M → Server worlds**, choose an existing map or create a named one to chan
 
 The defaults are **K** to create a waypoint and **N** to open the list. Horizon uses **B** for its emote wheel, and Freecam+ uses **U**. You can change the map shortcuts in Controls.
 
-Automatic death skulls appear at the death block after you respawn. Kadir's Map uses the server position when available and remembers the position from the death packet otherwise. In **M → Last death**, the world map jumps to the most recent death in that world. **/mapdeaths** shows the last ten saved entries from that world. New profiles retain points until you delete them. An optional waypoint setting can remove a point after you leave its area and return.
+Automatic death skulls appear at the death block after you respawn. For the first 45 seconds the skull pulses red on the world map, minimap, and in-world overlay. Zoom in to the death point on the world map to replay a short scatter of nearby drops the client saw. The replay is available for five minutes after respawning. Reduce map motion makes the highlight and the item spread static. Kadir's Map uses the server position when available and remembers the position from the death packet otherwise. In **M → Last death**, click to center the map or right-click to toggle navigation. The in-world indicator shows direction, horizontal distance and elevation difference and stops when you get within four blocks. Use a skull's context menu to track that death or replay the item scatter while the drop snapshot is available. **/mapdeaths** shows the last ten saved entries from that world. New profiles retain points until you delete them. An optional waypoint setting can remove a point after you leave its area and return.
+
+Right-click the map for **Export area from here**, then click the opposite corner to write one PNG. Press **Esc** or right-click again to cancel. The **Exploration overlay** shades gaps in the cached terrain on the 2D world map. Save scans show the number of processed regions while they run.
+
+Opening the map’s waypoint panel fades it in briefly. A ring marks the waypoint after jumping to it, and nearby points in the current view use a short camera glide. Turn on **Reduce map motion** in World map settings to disable these effects and the map opening fade.
 
 The interface follows your game language and defaults to English. To use the release in English, choose **English (US)** in Minecraft's language settings. Saved waypoint names stay as entered.
 
 ## Install
 
-Version 0.1.17 targets **Horizon Nightly 2026-11-22 (`f1bb66f`)** and **Minecraft Java Edition 26.3**. Horizon Launcher builds the native source `.hmod` with the signed SDK for that Nightly. To install the package manually, put it at `horizon-native-mods/trailgrid_maps.hmod` inside the instance directory. Enable Kadir's Map and build native mods for that instance.
+Version 0.1.26 targets **Horizon Nightly 2026-11-22 (`f1bb66f`)** and **Minecraft Java Edition 26.3**. Horizon Launcher builds the native source `.hmod` with the signed SDK for that Nightly. To install the package manually, put it at `horizon-native-mods/trailgrid_maps.hmod` inside the instance directory. Enable Kadir's Map and build native mods for that instance.
 
 Use [v0.1.10](https://github.com/groznen95/trailgrid/releases/tag/v0.1.10) for Nightly 2026-11-21 (`8f83e5c`) or [v0.1.0](https://github.com/groznen95/trailgrid/releases/tag/v0.1.0) for Nightly 2026-11-20 (`0a875da`). Updates use the same mod ID and data directory.
 
 Radar shows entities the client receives. Map teleport requires server permissions. On Horizon SMP the claim overlay can query `/claims` and `/claim info`; Waystones and Open Parties and Claims overlays depend on compatible data from the server. Version 0.1.7 was checked against the live Horizon SMP map and against separate test worlds on the same LAN address. See [VALIDATION](VALIDATION.md).
 
-On multiplayer maps, click the grid icon beside **Server worlds** to show or hide other players’ claims. On Horizon SMP, the overlay shows nearby chunks reported by the server. Your claims appear in green after the server confirms `/claim` and disappear after it confirms `/unclaim`. Enable **Show other players’ claims** in World map settings to show foreign claims in amber.
+On multiplayer maps, click the grid icon beside **Server worlds** to show or hide other players’ claims. On Horizon SMP, the overlay shows nearby chunks reported by the server. Your claims appear in green after the server confirms `/claim` and disappear after it confirms `/unclaim`. Enable **Show other players’ claims** in World map settings to show foreign claims in amber. The mod keeps surveyed foreign claims per map and refreshes them with new server replies.
 
 ## Copy maps and waypoints from a previous build
 
@@ -62,7 +68,7 @@ Close the game and use a profile with only one mapping mod enabled. Kadir's Map 
 
 The world map's import tools can also read supported waypoint, settings and cache formats from existing Xaero's Minimap and Xaero's World Map data. The Java mods themselves are separate products.
 
-To import modern settings, copy Xaero's `minimap` and `world-map` folders from `config/xaero` into the mod data folder's `xaero-config` directory. Keep `client.cfg` and `profiles` in each folder. Use **Import Xaero settings** from the world map's right-click menu. The importer reads the selected profile and supported client options, including the world-map PNG settings and disabled marker visibility. It also accepts the flat `minimap.cfg` and `worldmap.cfg` files used by earlier Kadir's Map versions.
+To import modern settings, copy Xaero's `minimap` and `world-map` folders from `config/xaero` into the mod data folder's `xaero-config` directory. Keep `client.cfg` and `profiles` in each folder. Use **Import Xaero settings** from the world map's right-click menu. Review the source profile, settings and skipped entries, then choose **Apply** to change your settings. The importer reads the selected profile and supported client options, including the world-map PNG settings and disabled marker visibility. It also accepts the flat `minimap.cfg` and `worldmap.cfg` files used by earlier Kadir's Map versions.
 
 ## Source and license
 

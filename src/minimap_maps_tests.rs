@@ -57,14 +57,15 @@ macro_rules! define_tests {
                     });
                 }
                 let mut export = PngExport {
+                    bounds: None,
                     dimension, layer, regions: false, night: false, max_edge: 512,
                     claims: BTreeMap::new(),
                 };
-                let default = cache.png_pixels(&export, [(-1, 0)], [-1, 0], [16, 16], 1);
+                let default = cache.png_pixels(&export, [(-1, 0)], [-16, 0], [16, 16], 1);
                 assert_eq!(&default[..4], &[174, 131, 87, 255]);
                 export.night = true;
                 export.claims.insert((-1, 0), (0, 0xff00ff00));
-                let styled = cache.png_pixels(&export, [(-1, 0)], [-1, 0], [16, 16], 1);
+                let styled = cache.png_pixels(&export, [(-1, 0)], [-16, 0], [16, 16], 1);
                 assert_eq!(&styled[..4], &[0, 255, 0, 255]);
                 assert_eq!(&styled[68..72], &[69, 65, 56, 255]);
                 let file = cache.export_png(&export, &dir.0, write_test).unwrap();
@@ -76,6 +77,32 @@ macro_rules! define_tests {
                 assert!(root.join(folder).join("2_0.png").is_file());
                 assert!(cache.export_png(&export, &dir.0, fail_second).is_err());
                 assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+            }
+
+            #[test]
+            fn selected_png_crops_blocks_across_negative_chunk_edges() {
+                fn write_crop(path: &Path, width: u32, height: u32, pixels: &[u8]) -> io::Result<()> {
+                    assert_eq!((width, height), (4, 2));
+                    for row in pixels.chunks_exact(16) {
+                        assert_eq!([row[3], row[7], row[11], row[15]], [255, 255, 0, 0]);
+                    }
+                    std::fs::write(path, [])
+                }
+                let directory = CacheDir::new("export-crop");
+                let dimension = Dimension::Overworld;
+                let layer = Layer::Surface;
+                let mut cache = Cache::default();
+                cache.insert(dimension, layer, [-1, 0], Tile {
+                    pixels: [80, 100, 120, 255].repeat(256),
+                    ..Tile::default()
+                });
+                let export = PngExport {
+                    dimension, layer, regions: true, bounds: Some(([-2, 7], [1, 8])),
+                    night: false, max_edge: 512, claims: BTreeMap::new(),
+                };
+                let filename = cache.export_png(&export, &directory.0, write_crop).unwrap();
+                assert!(filename.ends_with(".png"));
+                assert!(directory.0.join("exports").join(filename).is_file());
             }
 
             #[test]
@@ -1455,6 +1482,24 @@ macro_rules! define_tests {
                 assert!(!camera.moving());
             }
             #[test]
+            fn orbit_overlays_follow_height_and_clip_behind_the_camera() {
+                let mut view = view(Dimension::Overworld);
+                let camera = WorldCamera::orbit(view.center, 64., 0., 0., 20., view.span[1]);
+                view.relief = Some(Relief {
+                    pitch: 0., reference: 64., stride: 1,
+                    coverage: Arc::new(Coverage::default()), camera: Some(camera),
+                });
+                let square = [[-10.,64.,6.],[-6.,64.,6.],[-6.,64.,10.],[-10.,64.,10.]];
+                let flat = orbit_overlay(&view, &square);
+                let raised = orbit_overlay(&view, &square.map(|[x,_,z]| [x,70.,z]));
+                assert_eq!(flat.len(), 4);
+                assert!(raised[0][0] < flat[0][0]);
+                assert!(orbit_overlay(&view, &square.map(|[x,_,z]| [x,90.,z])).is_empty());
+                let segment = orbit_segment(&view, [[-8.,90.,8.],[-6.,60.,8.]]).unwrap();
+                assert!(segment.into_iter().flatten().all(f64::is_finite));
+            }
+
+            #[test]
             fn camera_eases_instead_of_jumping_and_snaps_on_a_teleport() {
                 let mut camera = Camera::new([0.0; 2], 2.0);
                 camera.follow([32.0, 0.0]);
@@ -1996,6 +2041,39 @@ macro_rules! define_tests {
             }
 
             #[test]
+            fn close_pan_prefetches_saved_heights_around_the_camera_and_lookahead() {
+                let dir = CacheDir::new("relief-ahead");
+                let d = Dimension::Overworld;
+                let layer = Layer::Surface;
+                {
+                    let mut cache = Cache::open(&dir.0, "save:relief-ahead", 16 * 1024 * 1024).unwrap();
+                    for chunk in [[-7, 5], [1, 5], [800, 5]] {
+                        let mut tile = saved_tile();
+                        tile.heights = [73; 256];
+                        save_chunk(&mut cache, d, layer, chunk, tile);
+                    }
+                    cache.flush().unwrap();
+                }
+                let cache = Cache::open(&dir.0, "save:relief-ahead", 16 * 1024 * 1024).unwrap();
+                let mut camera = view(d);
+                camera.center = [-56., 88.];
+                camera.span = [128.; 2];
+                camera.width = 768;
+                let mut target = camera.clone();
+                target.center = [24., 88.];
+                let mut prefetch = ReliefPrefetch::default();
+                assert!(prefetch.advance(&cache, &camera, &target));
+                let coverage = cache.coverage();
+                assert_eq!(coverage.detailed_height(d, layer, [-104, 88]), Some(73));
+                assert_eq!(coverage.detailed_height(d, layer, [24, 88]), Some(73));
+                assert!(coverage.detailed_tile(d, layer, [800, 5]).is_none());
+                assert!(!prefetch.advance(&cache, &camera, &target));
+                camera.span = [4096.; 2];
+                assert!(!prefetch.advance(&cache, &camera, &target));
+                assert!(prefetch.region.is_none() && prefetch.pending.is_empty());
+            }
+
+            #[test]
             fn tilted_view_picks_the_raised_surface_at_different_headings() {
                 let mut cache = Cache::default();
                 let mut tile = Tile { pixels: vec![255; 1024], heights: [64; 256], ..Tile::default() };
@@ -2003,7 +2081,7 @@ macro_rules! define_tests {
                 cache.insert(Dimension::Overworld, Layer::Surface, [-1, 0], tile);
                 let mut frame = view(Dimension::Overworld);
                 frame.center = [-8.5, 7.5];
-                frame.relief = Some(Relief { pitch: 0.65, reference: 64., stride: 1, coverage: Arc::new(cache.coverage()) });
+                frame.relief = Some(Relief { pitch: 0.65, reference: 64., stride: 1, coverage: Arc::new(cache.coverage()), camera: None });
                 for angle in [0., 0.7, 1.6, -2.2] {
                     frame.angle = angle;
                     let [x,y] = frame.screen_at(frame.center);

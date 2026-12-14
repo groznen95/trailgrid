@@ -147,7 +147,7 @@ impl Hooks for Mod {
             ("world_claims", true),
             ("world_other_claims", false),
             ("world_high_detail", true),
-            ("world_relief", true),
+            ("world_relief", false),
             ("minimap_current_claim", true),
             ("waystones_discovered", true),
             ("waystones_other", true),
@@ -164,6 +164,8 @@ impl Hooks for Mod {
             ("map_fast_writes",false),
             ("map_server_radius",false),
             ("map_open_animation",false),
+            ("world_reduce_motion",false),
+            ("world_exploration_overlay",false),
             ("minimap_compass_front",true),
             ("waypoints_new_bottom",true),
 

@@ -7,9 +7,11 @@ use ::trailgrid_maps::runtime::{Dimension, maps::{self, Layer, SavedTiles}};
 use horizon_client::chunk::LevelShape;
 use horizon_core::{nbt::Limits, position::ChunkPos};
 use horizon_world::region::RegionFile;
-use std::{fs, io, path::{Component, Path}, sync::Arc};
+use std::{fs, io, path::{Component, Path}, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
-pub(super) fn reader(game: &Game<'_>, leaves: Option<Arc<LeafPalette>>) -> Result<SavedTiles, String> {
+pub(super) fn reader(
+    game: &Game<'_>, world: &str, leaves: Option<Arc<LeafPalette>>, completed_regions: Arc<AtomicUsize>,
+) -> Result<SavedTiles, String> {
     let root = if let Some(server) = game.integrated.as_ref() {
         let name = Path::new(&server.save_folder);
         let mut components = name.components();
@@ -20,6 +22,7 @@ pub(super) fn reader(game: &Game<'_>, leaves: Option<Arc<LeafPalette>>) -> Resul
     } else {
         game.native_data_dir(::trailgrid_maps::runtime::MOD_ID).join("world-import")
     };
+    let archive = super::map_orbit_terrain::import_archive(game, world);
     let resources = Arc::clone(&game.res);
     let biomes = game.world_biomes.as_ref().unwrap_or_else(|| game.res.biomes()).clone();
     let registry = game.pack.assets.registry;
@@ -29,6 +32,7 @@ pub(super) fn reader(game: &Game<'_>, leaves: Option<Arc<LeafPalette>>) -> Resul
     let mut entries = None::<fs::ReadDir>;
     let mut region = None::<(RegionFile, std::vec::IntoIter<ChunkPos>)>;
     let mut checked = false;
+    let mut archive_warned = false;
     Ok(Box::new(std::iter::from_fn(move || {
         if !checked {
             checked = true;
@@ -51,11 +55,16 @@ pub(super) fn reader(game: &Game<'_>, leaves: Option<Arc<LeafPalette>>) -> Resul
                         Dimension::End => LevelShape::END,
                         Dimension::Player => unreachable!("regions have a saved dimension"),
                     };
-                    let Some(chunk) = horizon_client::save::decode_with(&nbt, registry, &biomes, None, shape.column()) else {
+                    let Some(mut chunk) = horizon_client::save::decode_with(&nbt, registry, &biomes, None, shape.column()) else {
                         return Ok(None);
                     };
                     if (chunk.x, chunk.z) != (pos.x, pos.z) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "Saved chunk does not match the region slot"));
+                    }
+                    horizon_client::save::load_light(&nbt.tag, &mut chunk, shape.sky_light);
+                    if let Err(error) = archive(dimension, &chunk) && !archive_warned {
+                        log::warn!("[trailgrid_maps] Could not archive imported geometry: {error}");
+                        archive_warned = true;
                     }
                     let snapshot = Snapshot::saved(chunk, shape.min_y..shape.max_y(), air);
                     let (tile, _) = sample_chunk_tile(&snapshot, &resources, &biomes, leaves.as_deref(),
@@ -65,6 +74,7 @@ pub(super) fn reader(game: &Game<'_>, leaves: Option<Arc<LeafPalette>>) -> Resul
                 return Some(result);
             }
             region = None;
+            completed_regions.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(files) = entries.as_mut() {
             if let Some(entry) = files.next() {

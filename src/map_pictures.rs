@@ -11,6 +11,12 @@ pub fn create(width: u32, height: u32, pixels: Vec<u8>) -> Arc<Picture> {
     with_filter(width, height, pixels, false)
 }
 
+pub fn terrain(width: u32, height: u32, mut pixels: Vec<u8>, blur: bool) -> Arc<Picture> {
+    // Relief walls and their textured tops can share one ordered texture run.
+    pixels.resize(pixels.len() + width as usize * 4, 255);
+    with_filter(width, height + 1, pixels, blur)
+}
+
 pub fn with_filter(width: u32, height: u32, pixels: Vec<u8>, blur: bool) -> Arc<Picture> {
     // Resource pictures allocate upward from 1. Native map pages own the high
     // half of the ID space and never reuse an ID across resource reloads.

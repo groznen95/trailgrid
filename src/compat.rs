@@ -291,13 +291,8 @@ pub(super) fn write_map_setting(game:&mut Game<'_>,key:&str,value:&str) -> bool 
     true
 }
 
-pub fn apply_xaero_settings(game: &mut Game<'_>, mut import: ::trailgrid_maps::xaero_settings::Import)
-    -> std::io::Result<(usize,Vec<String>,Option<String>)>
-{
-    use ::trailgrid_maps::{runtime::{MOD_ID,write_preferences_file},xaero_settings};
-    use std::{collections::BTreeMap,fs::File,io::{self,Read}};
-    let directory=game.native_data_dir(MOD_ID);
-    let mut applied=0;
+pub(super) fn prepare_xaero_settings(game: &Game<'_>, import: &mut ::trailgrid_maps::xaero_settings::Import) {
+    let directory = game.native_data_dir(::trailgrid_maps::runtime::MOD_ID);
     let source = super::minimap_radar_editor::source(&directory, import.profile.as_deref())
         .ok().flatten()
         .or_else(|| import.radar_categories.take());
@@ -310,6 +305,22 @@ pub fn apply_xaero_settings(game: &mut Game<'_>, mut import: ::trailgrid_maps::x
     if let Some(enabled)=activate_radar {
         import.settings.insert("use_xaero_radar",enabled.to_string());
     }
+    import.settings.retain(|key, _| {
+        let supported = setting(game, key).is_some();
+        if !supported { import.unsupported.push((*key).to_owned()); }
+        supported
+    });
+    import.unsupported.sort_unstable();
+    import.unsupported.dedup();
+}
+
+pub fn apply_xaero_settings(game: &mut Game<'_>, mut import: ::trailgrid_maps::xaero_settings::Import)
+    -> std::io::Result<(usize,Vec<String>,Option<String>)>
+{
+    use ::trailgrid_maps::{runtime::{MOD_ID,write_preferences_file},xaero_settings};
+    use std::{collections::BTreeMap,fs::File,io::{self,Read}};
+    let directory=game.native_data_dir(MOD_ID);
+    let mut applied=0;
     let restore_file=directory.join("xaero-profile-restore.json");
     if import.switching || import.profile.is_some() {
         let mut restore=match File::open(&restore_file) {
