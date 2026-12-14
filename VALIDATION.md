@@ -1,5 +1,9 @@
 # Kadir's Map validation
 
+## 0.1.27
+
+Built with the launcher's `native-build` against Horizon Nightly 2026-12-13 (`7ec3f5b`), Minecraft 26.3 and Mixins `e59da90`, on macOS Apple Silicon. `cargo horizon-mod check` passes. The radar shows nothing on remote servers: it works only in singleplayer and for the host of an opened LAN world, so it cannot reveal entities behind blocks where a server has not allowed it. `Game::hud` is test-only in `7ec3f5b`, so the map-only frame builds its HUD batch with `HudBatch::new` and `hud_into`. Not yet run in game.
+
 ## 0.1.26
 
 - Horizon Nightly 2026-11-22 (`f1bb66f`) selected `native-f1bb66f-0d36ac8103f5` in the test profile. All 66 archive entries matched the source files.

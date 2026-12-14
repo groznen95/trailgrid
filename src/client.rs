@@ -6278,6 +6278,12 @@ pub(super) fn tick_radar(game: &Game<'_>) {
             "radar_icon_size" => 9.,
             _ => 0.,
         });
+    // Entities behind blocks are X-ray/ESP on a server that never allowed it: the radar works only in
+    // the player's own world (singleplayer, or the host of an opened LAN world).
+    if game.remote.is_some() && game.integrated.is_none() {
+        radar::clear();
+        return;
+    }
     if !radar::sample_due(setting("radar")>0.) {return;}
     if !radar::uses_categories() {
         radar::update(game, setting, |_,_,_| Facts::default());
