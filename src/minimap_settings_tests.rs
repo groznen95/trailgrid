@@ -734,6 +734,30 @@ macro_rules! define_tests {
             }
 
             #[test]
+            fn death_bearing_accounts_for_camera_yaw_and_a_vertical_target() {
+                for (target, yaw, expected) in [
+                    ([0., 20.], 0., [0., -1.]),
+                    ([20., 0.], 0., [1., 0.]),
+                    ([-20., 0.], 90., [0., -1.]),
+                    ([0., 20.], 180., [0., 1.]),
+                ] {
+                    let actual = death_bearing(target, yaw).unwrap();
+                    assert!(actual.into_iter().zip(expected).all(|(a,b)| (a-b).abs() < 0.000001));
+                }
+                assert_eq!(death_bearing([0.,0.], 90.), None);
+            }
+
+            #[test]
+            fn fresh_death_flash_keeps_the_marker_visible_and_respects_reduced_motion() {
+                let ago = std::time::Duration::from_millis;
+                assert_eq!(death_flash(ago(0), false), Some(0xffff4d58));
+                assert_eq!(death_flash(ago(360), false), Some(0xff9e2733));
+                assert_eq!(death_flash(ago(720), false), Some(0xffff4d58));
+                assert_eq!(death_flash(ago(360), true), Some(0xffff4d58));
+                assert_eq!(death_flash(ago(45_000), false), None);
+            }
+
+            #[test]
             fn respawn_prefers_the_server_death_block_and_ignores_portals_and_reconnects() {
                 let world = "server:example";
                 let mut capture = DeathCapture::new();

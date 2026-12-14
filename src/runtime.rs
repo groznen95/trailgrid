@@ -2197,6 +2197,16 @@ impl DeathCapture {
 pub const DEATH_WAYPOINT_COLOR: u32 = 0x000000;
 /// A death waypoint is removed once the player gets this close, in blocks.
 pub const DEATH_WAYPOINT_REACH: f64 = 4.0;
+
+/// Keep the fresh marker visible between pulses and use one solid red with reduced motion.
+pub fn death_flash(elapsed: std::time::Duration, reduce_motion: bool) -> Option<u32> {
+    let ms = elapsed.as_millis();
+    (ms < 45_000).then_some(if reduce_motion || ms % 720 < 360 {
+        0xffff4d58
+    } else {
+        0xff9e2733
+    })
+}
 const MAX_BIOME_NAME: usize = 128;
 
 impl Waypoint {
@@ -2662,6 +2672,14 @@ fn death_waypoint_name(waypoints: &[Waypoint], base: &str) -> String {
 /// Whether a death waypoint is close enough to pick up after respawning.
 pub fn death_waypoint_reached(player: [f64; 3], waypoint: &Waypoint) -> bool {
     waypoint.icon == WaypointIcon::Skull && waypoint.within_reach(player)
+}
+
+pub fn death_bearing(delta: [f64; 2], yaw: f64) -> Option<[f32; 2]> {
+    let [dx, dz] = delta;
+    let length = dx.hypot(dz);
+    if length < 0.25 { return None; }
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    Some([((dx * cos + dz * sin) / length) as f32, ((dx * sin - dz * cos) / length) as f32])
 }
 
 #[derive(Default)]
@@ -5256,6 +5274,7 @@ pub mod maps {
         pub reference: f64,
         pub stride: i32,
         pub coverage: Arc<Coverage>,
+        pub camera: Option<WorldCamera>,
     }
 
     impl std::fmt::Debug for Relief {
@@ -5267,7 +5286,62 @@ pub mod maps {
     impl PartialEq for Relief {
         fn eq(&self, other: &Self) -> bool {
             self.pitch == other.pitch && self.reference == other.reference && self.stride == other.stride
+                && self.camera == other.camera
                 && Arc::ptr_eq(&self.coverage, &other.coverage)
+        }
+    }
+
+    /// The lens and pose shared by Horizon's terrain renderer and the map overlays.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct WorldCamera {
+        pub position: [f64; 3],
+        pub yaw: f32,
+        pub pitch: f32,
+        pub fov: f32,
+        distance: f64,
+        back: [f64; 3],
+        right: [f64; 3],
+        down: [f64; 3],
+    }
+
+    impl WorldCamera {
+        pub fn orbit(center: [f64; 2], height: f64, angle: f64, tilt: f64, distance: f64, span: f64) -> Self {
+            let (sin, cos) = angle.sin_cos();
+            let (tilt_sin, tilt_cos) = tilt.sin_cos();
+            let back = [-sin * tilt_sin, tilt_cos, cos * tilt_sin];
+            let target = [center[0], height, center[1]];
+            Self {
+                position: std::array::from_fn(|axis| target[axis] + distance * back[axis]),
+                yaw: (180. + angle.to_degrees()) as f32,
+                pitch: (90. - tilt.to_degrees()) as f32,
+                fov: (2. * (span / (2. * distance)).atan()).to_degrees() as f32,
+                distance,
+                back,
+                right: [cos, 0., sin],
+                down: [-sin * tilt_cos, -tilt_sin, cos * tilt_cos],
+            }
+        }
+
+        fn depth(self, relative: [f64; 3]) -> f64 {
+            self.distance - (0..3).map(|i| relative[i] * self.back[i]).sum::<f64>()
+        }
+
+        fn project(self, relative: [f64; 3], clip_behind_camera: bool) -> [f64; 2] {
+            let dot = |axis: [f64; 3]| (0..3).map(|i| relative[i] * axis[i]).sum::<f64>();
+            let depth = self.depth(relative);
+            if depth <= 0.05 && !clip_behind_camera {
+                return [f64::INFINITY; 2];
+            }
+            let scale = self.distance / depth.max(0.05);
+            [dot(self.right) * scale, dot(self.down) * scale]
+        }
+
+        pub fn ray(self, offset: [f64; 2]) -> [f64; 3] {
+            let direction = std::array::from_fn::<_, 3, _>(|i| {
+                -self.back[i] + (self.right[i] * offset[0] + self.down[i] * offset[1]) / self.distance
+            });
+            let length = direction.into_iter().map(|v| v * v).sum::<f64>().sqrt();
+            direction.map(|v| v / length)
         }
     }
 
@@ -5411,6 +5485,16 @@ pub mod maps {
             let (s, c) = self.angle.sin_cos();
             let dx = world_x - self.center[0];
             let dz = world_z - self.center[1];
+            if let Some(relief) = &self.relief
+                && let Some(camera) = relief.camera
+            {
+                let dy = height.map_or(0., |y| f64::from(y) + 1. - relief.reference);
+                let [x, y] = camera.project([dx, dy, dz], false);
+                return [
+                    (x / self.span[0] + 0.5) * self.width as f64,
+                    (y / self.span[1] + 0.5) * self.height as f64,
+                ];
+            }
             let flat_x = dx * c + dz * s;
             let flat_z = -dx * s + dz * c;
             let y = self.relief.as_ref().map_or(flat_z, |relief| {
@@ -5497,6 +5581,17 @@ pub mod maps {
             self.target = center;
             self.anchor = None;
         }
+        pub fn snap_zoom(&mut self, zoom: f64) {
+            self.zoom = zoom;
+            self.zoom_target = zoom;
+            self.anchor = None;
+        }
+
+        pub fn glide_to(&mut self, point: [f64; 2]) {
+            self.anchor = None;
+            self.target = point;
+        }
+
         pub fn follow(&mut self, point: [f64; 2]) {
             if distance(self.center, point) > SNAP_DISTANCE {
                 self.snap(point);
@@ -5963,19 +6058,30 @@ pub mod maps {
             let change = height.map_or(0., |height| f64::from(height)-relief.reference);
             (cos, change.clamp(-RELIEF_HEIGHT_LIMIT,RELIEF_HEIGHT_LIMIT)*sin)
         });
-        let mut points: Vec<_> = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
+        let points: Vec<_> = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
             .into_iter()
             .map(|p| {
                 let dx = bounds[0] as f64 + p[0] * bounds[2] as f64 - view.center[0];
                 let dz = bounds[1] as f64 + p[1] * bounds[3] as f64 - view.center[1];
+                let [x, y] = match view.relief.as_ref().and_then(|r| r.camera.map(|c| (r, c))) {
+                    Some((relief, camera)) => {
+                        let dy = height.map_or(0., |y| f64::from(y) + 1. - relief.reference);
+                        camera.project([dx, dy, dz], true)
+                    }
+                    None => [dx * cs + dz * sn, (-dx * sn + dz * cs) * depth - lift],
+                };
                 [
-                    (dx * cs + dz * sn) / view.span[0],
-                    ((-dx * sn + dz * cs) * depth - lift) / view.span[1],
+                    x / view.span[0],
+                    y / view.span[1],
                     f64::from(uv[0]) + p[0] * f64::from(uv[2]),
                     f64::from(uv[1]) + p[1] * f64::from(uv[3]),
                 ]
             })
             .collect();
+        clip_map_polygon(view, points)
+    }
+
+    fn clip_map_polygon(view: &View, mut points: Vec<[f64; 4]>) -> Vec<[f64; 4]> {
         if (0..2).any(|axis| {
             points.iter().all(|p| p[axis] < -0.5) || points.iter().all(|p| p[axis] > 0.5)
         }) {
@@ -6034,6 +6140,51 @@ pub mod maps {
         }
         points
     }
+    pub fn orbit_segment(view: &View, points: [[f64; 3]; 2]) -> Option<[[f64; 4]; 2]> {
+        let relief = view.relief.as_ref()?;
+        let camera = relief.camera?;
+        let mut relative = points.map(|[x, y, z]| [x - view.center[0], y - relief.reference, z - view.center[1]]);
+        let depth = relative.map(|point| camera.depth(point) - 0.1);
+        if depth[0] < 0. && depth[1] < 0. { return None; }
+        for i in 0..2 {
+            if depth[i] < 0. {
+                let t = depth[i] / (depth[i] - depth[1-i]);
+                relative[i] = [0,1,2].map(|axis| relative[i][axis] + (relative[1-i][axis] - relative[i][axis]) * t);
+            }
+        }
+        Some(relative.map(|point| {
+            let [x,y] = camera.project(point, false);
+            [x / view.span[0], y / view.span[1], 0., 0.]
+        }))
+    }
+
+    pub fn orbit_overlay(view: &View, points: &[[f64; 3]]) -> Vec<[f64; 4]> {
+        let Some(relief) = &view.relief else { return Vec::new() };
+        let Some(camera) = relief.camera else { return Vec::new() };
+        let relative = |[x, y, z]: [f64; 3]| [x - view.center[0], y - relief.reference, z - view.center[1]];
+        let mut clipped = Vec::with_capacity(points.len() + 2);
+        let Some(&last) = points.last() else { return clipped };
+        let mut previous = relative(last);
+        let mut before = camera.depth(previous) - 0.1;
+        for &point in points {
+            let point = relative(point);
+            let after = camera.depth(point) - 0.1;
+            if (before >= 0.) != (after >= 0.) {
+                let t = before / (before - after);
+                let crossing: [f64; 3] = std::array::from_fn(|axis| previous[axis] + (point[axis] - previous[axis]) * t);
+                let [x,y] = camera.project(crossing, false);
+                clipped.push([x / view.span[0], y / view.span[1], 0., 0.]);
+            }
+            if after >= 0. {
+                let [x,y] = camera.project(point, false);
+                clipped.push([x / view.span[0], y / view.span[1], 0., 0.]);
+            }
+            previous = point;
+            before = after;
+        }
+        clip_map_polygon(view, clipped)
+    }
+
     struct AtlasCache {
         key: (u64, Dimension, Layer, TerrainStyle, u64),
         terrain: Arc<TerrainAtlas>,
@@ -6193,6 +6344,7 @@ pub mod maps {
         pub dimension: Dimension,
         pub layer: Layer,
         pub regions: bool,
+        pub bounds: Option<([i32; 2], [i32; 2])>,
         pub night: bool,
         pub max_edge: u16,
         pub claims: BTreeMap<(i32, i32), (u32, u32)>,
@@ -6384,6 +6536,57 @@ pub mod maps {
         }
         Ok(tile)
     }
+    #[derive(Default)]
+    struct ReliefPrefetch {
+        region: Option<(u64, Dimension, [i64; 4])>,
+        pending: std::collections::VecDeque<RecordKey>,
+    }
+
+    impl ReliefPrefetch {
+        fn advance(&mut self, cache: &Cache, view: &View, target: &View) -> bool {
+            if !view.large || view.layer != Layer::Surface || view.span[0] > view.width as f64 * CLOSE_ZOOM {
+                if self.region.is_some() { *self = Self::default(); }
+                return false;
+            }
+            let Some(backing) = &cache.backing else { return false; };
+            let predicted = view.predictive(target);
+            let region = predicted.atlas_region();
+            let tag = (view.session, view.dimension, region);
+            let prefix = record_key(view.dimension, view.layer, 0, 0);
+            let mut backing = backing.borrow_mut();
+            if self.region != Some(tag) {
+                self.region = Some(tag);
+                let distance = |key: &RecordKey, center: [f64; 2]| {
+                    let dx = f64::from(key[3]) * 16. + 8. - center[0];
+                    let dz = f64::from(key[4]) * 16. + 8. - center[1];
+                    dx * dx + dz * dz
+                };
+                let mut keys = backing.store.query(prefix[0], prefix[1], prefix[2], region, 8192);
+                keys.sort_unstable_by(|a, b| {
+                    let score = |key| distance(key, view.center).min(distance(key, predicted.center) + 1024.);
+                    score(a).total_cmp(&score(b))
+                });
+                // Leave room in the disk-read LRU for terrain colors and neighbors.
+                let capacity = (backing.limit / 12_288).clamp(16, 1024);
+                self.pending = keys.into_iter().take(capacity).filter(|key| {
+                    !backing.reads.contains_key(key) && !backing.unreadable.contains(key)
+                        && !cache.tiles.contains_key(&(view.dimension, view.layer, key[3], key[4]))
+                }).collect();
+            }
+            let start = Instant::now();
+            let mut loaded = 0;
+            for _ in 0..24 {
+                if start.elapsed() >= Duration::from_millis(3) { break; }
+                let Some(key) = self.pending.pop_front() else { break; };
+                if !backing.reads.contains_key(&key) && backing.get(key).is_some() { loaded += 1; }
+            }
+            if loaded > 0 {
+                super::profiling::record("relief-prefetch", start.elapsed(), loaded, 0);
+            }
+            loaded > 0
+        }
+    }
+
     struct Backing {
         store: Store,
         reads: BTreeMap<RecordKey, (u64, Arc<Tile>)>,
@@ -6835,6 +7038,12 @@ pub mod maps {
                     .filter(|key| key[..3] == prefix[..3] && key[5] == 0)
                     .map(|key| (key[3], key[4])));
             }
+            if let Some((min, max)) = export.bounds {
+                chunks.retain(|&(x, z)| {
+                    (min[0].div_euclid(16)..=max[0].div_euclid(16)).contains(&x)
+                        && (min[1].div_euclid(16)..=max[1].div_euclid(16)).contains(&z)
+                });
+            }
             let &(x, z) = chunks.first()
                 .ok_or_else(|| io::Error::other("No explored terrain in this layer"))?;
             let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -6842,7 +7051,7 @@ pub mod maps {
             let directory = directory.join("exports");
             std::fs::create_dir_all(&directory)?;
             let name = format!("map-{}-{timestamp}", dimension.name());
-            if export.regions {
+            if export.regions && export.bounds.is_none() {
                 let mut regions = BTreeMap::<_, Vec<_>>::new();
                 for (x, z) in chunks {
                     regions.entry((x.div_euclid(32), z.div_euclid(32))).or_default().push((x, z));
@@ -6851,7 +7060,7 @@ pub mod maps {
                 std::fs::create_dir(&partial)?;
                 let result = (|| {
                     for ((x, z), chunks) in regions {
-                        let origin = [i64::from(x) * 32, i64::from(z) * 32];
+                        let origin = [i64::from(x) * 512, i64::from(z) * 512];
                         let image = self.png_pixels(export, chunks, origin, [512, 512], 1);
                         write(&partial.join(format!("{x}_{z}.png")), 512, 512, &image)?;
                     }
@@ -6871,13 +7080,20 @@ pub mod maps {
                 max[0] = max[0].max(i64::from(x));
                 max[1] = max[1].max(i64::from(z));
             }
-            let wide = (max[0] - min[0] + 1) * 16;
-            let deep = (max[1] - min[1] + 1) * 16;
+            let (min, max) = export.bounds.map_or_else(
+                || (min.map(|v| v * 16), max.map(|v| v * 16 + 15)),
+                |(min, max)| (min.map(i64::from), max.map(i64::from)),
+            );
+            let wide = max[0] - min[0] + 1;
+            let deep = max[1] - min[1] + 1;
             let edge = i64::from(export.max_edge.clamp(512, 4096));
             let scale = ((wide.max(deep) + edge - 1) / edge).max(1);
             let width = ((wide + scale - 1) / scale) as usize;
             let height = ((deep + scale - 1) / scale) as usize;
             let image = self.png_pixels(export, chunks, min, [width, height], scale);
+            if export.bounds.is_some() && !image.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+                return Err(io::Error::other("No explored terrain in the selected area"));
+            }
             let name = format!("{name}.png");
             write(&directory.join(&name), width as u32, height as u32, &image)?;
             Ok(name)
@@ -6890,12 +7106,18 @@ pub mod maps {
             let mut image = vec![0; width * height * 4];
             for (x, z) in chunks {
                 let tile = self.shaded_chunk(export.dimension, export.layer, [x, z]);
-                let left = (i64::from(x) - min[0]) * 16;
-                let top = (i64::from(z) - min[1]) * 16;
+                let left = i64::from(x) * 16;
+                let top = i64::from(z) * 16;
                 let claim = export.claims.get(&(x, z));
                 for (i, rgba) in tile.chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0) {
-                    let px = ((left + (i % 16) as i64) / scale) as usize;
-                    let pz = ((top + (i / 16) as i64) / scale) as usize;
+                    let block = [left + (i % 16) as i64, top + (i / 16) as i64];
+                    if let Some((lower, upper)) = export.bounds
+                        && (0..2).any(|axis| block[axis] < i64::from(lower[axis]) || block[axis] > i64::from(upper[axis]))
+                    {
+                        continue;
+                    }
+                    let px = ((block[0] - min[0]) / scale) as usize;
+                    let pz = ((block[1] - min[1]) / scale) as usize;
                     let at = (px + pz * width) * 4;
                     let pixel = &mut image[at..at + 4];
                     pixel.copy_from_slice(rgba);
@@ -8923,10 +9145,11 @@ pub mod maps {
                     let mut paused = false;
                     let mut blocked_format=None;
                     let mut last_probe=None;
-                    let mut last_close_center = None;
+                    let mut relief_prefetch = ReliefPrefetch::default();
                     let mut scan = None::<SaveScan>;
                     loop {
-                        let busy=scan.is_some() || cache.visual_work()&&input.lock().unwrap_or_else(|e|e.into_inner()).is_some();
+                        let busy=scan.is_some() || !relief_prefetch.pending.is_empty()
+                            || cache.visual_work()&&input.lock().unwrap_or_else(|e|e.into_inner()).is_some();
                         let first = match rx.recv_timeout(Duration::from_millis(if busy {1} else {100})) {
                             Ok(job) => Some(job),
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -8953,6 +9176,7 @@ pub mod maps {
                             }
                             if !paused {
                                 cache = Cache::default();
+                                relief_prefetch = ReliefPrefetch::default();
                                 blocked_format=None;
                                 *errors.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 if let (Some(directory), Some(b)) = (&directory, &wanted) {
@@ -9200,27 +9424,12 @@ pub mod maps {
                         paused_state.store(paused, Ordering::Release);
                         *upgrade_notice.lock().unwrap_or_else(|e|e.into_inner())=configured.as_ref().filter(|_|cache.backing.as_ref().is_some_and(|b|b.borrow().store.upgrade_pending)).map(|b|b.world.clone()).or_else(||blocked_format.clone());
                         let Some(view) = input.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                            relief_prefetch = ReliefPrefetch::default();
                             continue;
                         };
                         if view.session != current || view.session != active.load(Ordering::Acquire) {
+                            relief_prefetch = ReliefPrefetch::default();
                             continue;
-                        }
-                        // Read saved heights around a close-up camera even when its color atlas
-                        // came from precomputed overviews and the player is elsewhere.
-                        if view.large && view.layer == Layer::Surface && view.span[0] <= view.width as f64 * CLOSE_ZOOM {
-                            let [x, z] = view.center.map(|value| (value.floor() as i32).div_euclid(16));
-                            let center = (current, view.dimension, x, z);
-                            if last_close_center != Some(center) {
-                                for dz in -1..=1 {
-                                    for dx in -1..=1 {
-                                        cache.tile_at((view.dimension, view.layer, x + dx, z + dz));
-                                    }
-                                }
-                                last_close_center = Some(center);
-                                changed = true;
-                            }
-                        } else {
-                            last_close_center = None;
                         }
                         let point=*requested_probe.lock().unwrap_or_else(|e|e.into_inner());
                         if let Some((session,d,layer,at))=point.filter(|(s,d,l,_)|*s==current&&*d==view.dimension&&*l==view.layer) {
@@ -9245,6 +9454,7 @@ pub mod maps {
                             }
                         }
                         let target=prediction.lock().unwrap_or_else(|e|e.into_inner()).clone().filter(|v|v.session==view.session&&v.dimension==view.dimension&&v.layer==view.layer&&v.large==view.large).unwrap_or_else(||view.clone());
+                        changed |= relief_prefetch.advance(&cache, &view, &target);
                         let before=cache.clock;
                         if !paused && let Err(e)=cache.presentation_step(&view,&target,shading.as_ref()) {
                             paused=true;
